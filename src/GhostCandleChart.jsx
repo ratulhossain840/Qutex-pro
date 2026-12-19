@@ -1,152 +1,286 @@
+// FILE: GhostCandleChart.jsx
+// PATH: src/GhostCandleChart.jsx
+//
+// আসল ক্যান্ডেল + Ghost (AI) ক্যান্ডেল + FRVP (Fixed Range Volume Profile) ওভারলে।
+//
+// ফিক্স:
+//  • চার্ট একবারই তৈরি হয় (আগে প্রতিবার prop বদলালে ধ্বংস করে নতুন বানানো হতো → ঝিলিক/থেমে যাওয়া)।
+//    ডেটা, ghost ও FRVP আলাদা effect-এ আপডেট হয়।
+//  • Ghost ক্যান্ডেল একটি সিরিজে, প্রতি পয়েন্টে নিজস্ব রঙ: সাদা = UP, গোল্ডেন = DOWN।
+//  • Ghost-এর সময় = সর্বশেষ বন্ধ ক্যান্ডেল + ১ মিনিট (এন্ট্রি ক্যান্ডেল), তারপর +২ মিনিট।
+//  • সময় ডিভাইসের লোকাল টাইমে দেখায় (ডেটা UTC)।
+//  • FRVP: কাস্টম ক্যানভাস — বায়ার (সবুজ) / সেলার (লাল) বার, POC, VAH/VAL, সাপোর্ট/রেজিস্ট্যান্স লাইন।
+
 import { useEffect, useRef } from 'react'
 import { createChart } from 'lightweight-charts'
-
-// NOTE: uses chart.addCandlestickSeries(options) — the API present in the
-// lightweight-charts version this project actually resolved to. (v5's
-// addSeries(CandlestickSeries, options) needs a named "CandlestickSeries"
-// export that this installed version doesn't provide.)
+import { t } from './i18n'
+import { candleTime } from './signalEngine'
 
 const C = {
-  bg: 'transparent',
-  text: '#888',
+  text: '#8a93a3',
   grid: '#1a1f2e',
   green: '#0ecb81',
   red: '#f6465d',
-  // Ghost candle colors are now direction-based, not a flat gold:
-  // UP/bullish prediction -> white, DOWN/bearish prediction -> gold.
-  ghostUpFill: 'rgba(255, 255, 255, 0.45)',
-  ghostUpBorder: '#ffffff',
-  ghostDownFill: 'rgba(243, 186, 47, 0.45)',
-  ghostDownBorder: '#f3ba2f',
+  gold: '#f3ba2f',
+  ghostUp: 'rgba(255,255,255,0.45)',
+  ghostDown: 'rgba(243,186,47,0.45)',
 }
 
-// TwelveData "YYYY-MM-DD HH:mm:ss" -> unix seconds. Relative spacing between
-// candles is correct regardless of which timezone TwelveData used, since
-// every candle (and the ghost candles after it) is parsed the same way.
-const toUnixSeconds = (datetime) => {
-  const iso = datetime.replace(' ', 'T') + 'Z'
-  return Math.floor(new Date(iso).getTime() / 1000)
+const hhmm = (sec) => {
+  const d = new Date(sec * 1000)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
 /**
- * @param {Array} candles - chronological real candles: [{open,high,low,close,datetime}, ...]
- * @param {Array<{open:number,high:number,low:number,close:number}>|null} predicted
- *        - one or two Gemini ghost candles, chained in order (predicted[0] = next minute, predicted[1] = minute after)
- * @param {number} height - chart height in px
+ * @param candles   বন্ধ হওয়া ক্যান্ডেল [{open,high,low,close,datetime}] (পুরোনো→নতুন)
+ * @param predicted [candle1, candle2] | null   — {open,high,low,close}
+ * @param frvp      analyzeVolumeProfile() ফলাফল | null
+ * @param lang      'bn' | 'en'
  */
-export default function GhostCandleChart({ candles, predicted, height = 220 }) {
-  const containerRef = useRef(null)
+export default function GhostCandleChart({ candles, predicted, frvp, lang = 'bn', height = 230 }) {
+  const wrapRef = useRef(null)
+  const canvasRef = useRef(null)
   const chartRef = useRef(null)
+  const realRef = useRef(null)
+  const ghostRef = useRef(null)
+  const linesRef = useRef([])
+  const frvpRef = useRef(null)
+  const dirtyRef = useRef(true)
+  const lastTimeRef = useRef(0)
 
+  // ── চার্ট একবার তৈরি ─────────────────────────────────────
   useEffect(() => {
-    if (!containerRef.current) return
-    if (!candles || candles.length === 0) return
+    const wrap = wrapRef.current
+    if (!wrap) return undefined
 
-    const container = containerRef.current
-    const chart = createChart(container, {
+    const chart = createChart(wrap, {
+      width: wrap.clientWidth || 300,
       height,
-      layout: {
-        background: { type: 'solid', color: C.bg },
-        textColor: C.text,
-        fontSize: 10,
-      },
-      grid: {
-        vertLines: { color: C.grid },
-        horzLines: { color: C.grid },
-      },
+      layout: { background: { type: 'solid', color: 'transparent' }, textColor: C.text, fontSize: 10 },
+      grid: { vertLines: { color: C.grid }, horzLines: { color: C.grid } },
       rightPriceScale: { borderColor: C.grid },
-      timeScale: { borderColor: C.grid, timeVisible: true, secondsVisible: false },
+      timeScale: {
+        borderColor: C.grid, timeVisible: true, secondsVisible: false, rightOffset: 4,
+        tickMarkFormatter: (time) => hhmm(time),
+      },
+      localization: { timeFormatter: (time) => hhmm(time) },
       crosshair: { mode: 0 },
     })
     chartRef.current = chart
 
-    const realSeries = chart.addCandlestickSeries({
-      upColor: C.green,
-      downColor: C.red,
-      borderUpColor: C.green,
-      borderDownColor: C.red,
-      wickUpColor: C.green,
-      wickDownColor: C.red,
+    realRef.current = chart.addCandlestickSeries({
+      upColor: C.green, downColor: C.red,
+      borderUpColor: C.green, borderDownColor: C.red,
+      wickUpColor: C.green, wickDownColor: C.red,
+    })
+    ghostRef.current = chart.addCandlestickSeries({
+      upColor: C.ghostUp, downColor: C.ghostDown,
+      borderUpColor: '#ffffff', borderDownColor: C.gold,
+      wickUpColor: '#ffffff', wickDownColor: C.gold,
+      priceLineVisible: false, lastValueVisible: false,
     })
 
-    const realData = candles
-      .map(c => ({
-        time: toUnixSeconds(c.datetime),
-        open: parseFloat(c.open),
-        high: parseFloat(c.high),
-        low: parseFloat(c.low),
-        close: parseFloat(c.close),
-      }))
-      // lightweight-charts requires strictly ascending, de-duplicated time values
-      .filter((c, i, arr) => i === 0 || c.time > arr[i - 1].time)
+    // ── FRVP ক্যানভাস ওভারলে ──
+    const cv = canvasRef.current
+    let raf = 0
+    let sig = ''
 
-    realSeries.setData(realData)
+    const draw = () => {
+      const f = frvpRef.current
+      const series = realRef.current
+      const W = wrap.clientWidth
+      const H = height
+      if (!cv || !series || !chartRef.current) return
+      const dpr = window.devicePixelRatio || 1
+      if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+        cv.width = Math.round(W * dpr)
+        cv.height = Math.round(H * dpr)
+        cv.style.width = W + 'px'
+        cv.style.height = H + 'px'
+      }
+      const ctx = cv.getContext('2d')
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.clearRect(0, 0, W, H)
+      if (!f || !f.rows || !f.rows.length) return
 
-    // Ghost (predicted) candles — each gets its OWN series so each can be
-    // colored independently by its own direction (white=UP, gold=DOWN),
-    // rather than sharing one flat color regardless of direction.
-    if (predicted && predicted.length > 0 && realData.length > 0) {
-      const lastRealTime = realData[realData.length - 1].time
-      predicted.forEach((p, i) => {
-        if (!p) return
-        const isUp = p.close >= p.open
-        const ghostSeries = chart.addCandlestickSeries({
-          upColor: C.ghostUpFill,
-          downColor: C.ghostDownFill,
-          borderUpColor: C.ghostUpBorder,
-          borderDownColor: C.ghostDownBorder,
-          wickUpColor: C.ghostUpBorder,
-          wickDownColor: C.ghostDownBorder,
-          priceLineVisible: i === predicted.length - 1, // only the last ghost candle shows the price line
-          lastValueVisible: i === predicted.length - 1,
-        })
-        const ghostTime = lastRealTime + 60 * (i + 1) // +1 min, +2 min, ...
-        ghostSeries.setData([{ time: ghostTime, open: p.open, high: p.high, low: p.low, close: p.close }])
-        void isUp // color already encodes direction via up/down series options
-      })
+      const psW = chartRef.current.priceScale('right').width()
+      const plotR = Math.max(60, W - psW)
+      let x0 = chartRef.current.timeScale().timeToCoordinate(f.anchorTime)
+      x0 = Number.isFinite(x0) ? Math.max(0, Math.min(x0, plotR - 40)) : 0
+      const maxW = Math.min(plotR - x0, plotR * 0.34)
+      const maxT = Math.max(...f.rows.map((r) => r.total)) || 1
+
+      for (const r of f.rows) {
+        const y1 = series.priceToCoordinate(r.hi)
+        const y2 = series.priceToCoordinate(r.lo)
+        if (y1 === null || y2 === null) continue
+        const top = Math.min(y1, y2)
+        const h = Math.max(1, Math.abs(y2 - y1) - 0.6)
+        const inVA = r.lo >= f.val - 1e-12 && r.hi <= f.vah + 1e-12
+        const a = inVA ? 0.5 : 0.26
+        const wTot = (r.total / maxT) * maxW
+        const wBuy = r.total > 0 ? (r.buy / r.total) * wTot : 0
+        ctx.fillStyle = `rgba(14,203,129,${a})`
+        ctx.fillRect(x0, top, wBuy, h)
+        ctx.fillStyle = `rgba(246,70,93,${a})`
+        ctx.fillRect(x0 + wBuy, top, wTot - wBuy, h)
+      }
+
+      // শুরুর (anchor) দাগ
+      ctx.strokeStyle = 'rgba(243,186,47,0.55)'
+      ctx.setLineDash([3, 3])
+      ctx.beginPath()
+      ctx.moveTo(x0 + 0.5, 0)
+      ctx.lineTo(x0 + 0.5, H)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.fillStyle = 'rgba(243,186,47,0.9)'
+      ctx.font = '9px sans-serif'
+      ctx.fillText('FRVP', x0 + 4, 10)
     }
 
-    chart.timeScale().fitContent()
-
-    const handleResize = () => {
-      if (container) chart.applyOptions({ width: container.clientWidth })
+    const loop = () => {
+      raf = requestAnimationFrame(loop)
+      const f = frvpRef.current
+      const s = realRef.current
+      if (!f || !s) {
+        if (dirtyRef.current) { dirtyRef.current = false; draw() }
+        return
+      }
+      const ref = f.poc
+      const y = s.priceToCoordinate(ref)
+      const y2 = s.priceToCoordinate(ref + (f.vah - f.val || 1))
+      const x = chartRef.current.timeScale().timeToCoordinate(f.anchorTime)
+      const w = wrap.clientWidth
+      const cur = `${w}|${Math.round(y ?? -1)}|${Math.round(y2 ?? -1)}|${Math.round(x ?? -1)}`
+      if (cur !== sig || dirtyRef.current) {
+        sig = cur
+        dirtyRef.current = false
+        draw()
+      }
     }
-    window.addEventListener('resize', handleResize)
-    handleResize()
+    raf = requestAnimationFrame(loop)
+
+    const ro = new ResizeObserver(() => {
+      chart.applyOptions({ width: wrap.clientWidth })
+      dirtyRef.current = true
+    })
+    ro.observe(wrap)
 
     return () => {
-      window.removeEventListener('resize', handleResize)
+      cancelAnimationFrame(raf)
+      ro.disconnect()
       chart.remove()
       chartRef.current = null
+      realRef.current = null
+      ghostRef.current = null
+      linesRef.current = []
     }
-  }, [candles, predicted, height])
+  }, [height])
 
-  if (!candles || candles.length === 0) {
-    return (
-      <div style={{
-        height, display: 'flex', alignItems: 'center', justifyContent: 'center',
-        color: '#555', fontSize: 11, background: '#0d1117', borderRadius: 10,
-      }}>
-        চার্ট ডেটা নেই — সিগনাল জেনারেট করুন
-      </div>
-    )
-  }
+  // ── আসল ক্যান্ডেল ───────────────────────────────────────
+  useEffect(() => {
+    const s = realRef.current
+    const chart = chartRef.current
+    if (!s || !chart || !candles || !candles.length) return
+    const data = candles
+      .map((c) => ({
+        time: candleTime(c),
+        open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close),
+      }))
+      .filter((c, i, a) => c.time > 0 && Number.isFinite(c.close) && (i === 0 || c.time > a[i - 1].time))
+    s.setData(data)
+    const lastT = data.length ? data[data.length - 1].time : 0
+    if (lastT !== lastTimeRef.current) {
+      lastTimeRef.current = lastT
+      const n = data.length
+      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 70), to: n + 3 })
+    }
+    dirtyRef.current = true
+  }, [candles, height])
+
+  // ── Ghost ক্যান্ডেল ─────────────────────────────────────
+  useEffect(() => {
+    const g = ghostRef.current
+    if (!g) return
+    if (!predicted || !predicted.length || !candles || !candles.length) { g.setData([]); return }
+    const lastT = candleTime(candles[candles.length - 1])
+    if (!lastT) { g.setData([]); return }
+    const pts = predicted.filter(Boolean).map((p, i) => {
+      const up = p.close >= p.open
+      return {
+        time: lastT + 60 * (i + 1),
+        open: p.open, high: p.high, low: p.low, close: p.close,
+        color: up ? C.ghostUp : C.ghostDown,
+        borderColor: up ? '#ffffff' : C.gold,
+        wickColor: up ? '#ffffff' : C.gold,
+      }
+    })
+    g.setData(pts)
+  }, [predicted, candles, height])
+
+  // ── FRVP লাইন (POC, VAH, VAL, সাপোর্ট, রেজিস্ট্যান্স) ──
+  useEffect(() => {
+    const s = realRef.current
+    if (!s) return
+    for (const l of linesRef.current) { try { s.removePriceLine(l) } catch { /* ignore */ } }
+    linesRef.current = []
+    frvpRef.current = frvp || null
+    dirtyRef.current = true
+    if (!frvp) return
+    const add = (price, color, title, style = 2, width = 1) => {
+      if (!Number.isFinite(price)) return
+      linesRef.current.push(s.createPriceLine({ price, color, lineWidth: width, lineStyle: style, axisLabelVisible: false, title }))
+    }
+    add(frvp.poc, '#f3ba2f', 'POC', 0, 1)
+    add(frvp.vah, 'rgba(160,170,190,0.8)', 'VAH', 2)
+    add(frvp.val, 'rgba(160,170,190,0.8)', 'VAL', 2)
+    if (frvp.support) add(frvp.support.price, 'rgba(14,203,129,0.9)', 'BUY', 1)
+    if (frvp.resistance) add(frvp.resistance.price, 'rgba(246,70,93,0.9)', 'SELL', 1)
+  }, [frvp, candles, height])
+
+  const has = candles && candles.length > 0
 
   return (
     <div>
-      <div ref={containerRef} style={{ width: '100%', borderRadius: 10, overflow: 'hidden' }} />
-      {predicted && predicted.length > 0 && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 6, fontSize: 9.5, color: '#666', flexWrap: 'wrap' }}>
-          <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-            <span style={{ width: 10, height: 10, borderRadius: 2, background: C.ghostUpFill, border: `1px solid ${C.ghostUpBorder}` }} />
-            সাদা = AI প্রেডিক্টেড UP ক্যান্ডেল
-          </span>
-          <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-            <span style={{ width: 10, height: 10, borderRadius: 2, background: C.ghostDownFill, border: `1px solid ${C.ghostDownBorder}` }} />
-            গোল্ডেন = AI প্রেডিক্টেড DOWN ক্যান্ডেল
-          </span>
+      <div style={{ position: 'relative', borderRadius: 10, overflow: 'hidden', display: has ? 'block' : 'none' }}>
+        <div ref={wrapRef} style={{ width: '100%', height }} />
+        <canvas ref={canvasRef} style={{ position: 'absolute', left: 0, top: 0, pointerEvents: 'none' }} />
+      </div>
+
+      {!has && (
+        <div style={{
+          height, display: 'flex', alignItems: 'center', justifyContent: 'center',
+          color: '#555', fontSize: 11, background: '#0d1117', borderRadius: 10, textAlign: 'center', padding: 12,
+        }}>
+          {t(lang, 'chart.empty')}
+        </div>
+      )}
+
+      {has && (
+        <div style={{ marginTop: 6, fontSize: 9.5, color: '#666', display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {predicted && predicted.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ width: 10, height: 10, borderRadius: 2, background: C.ghostUp, border: '1px solid #fff' }} />
+                {t(lang, 'chart.ghostUp')}
+              </span>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ width: 10, height: 10, borderRadius: 2, background: C.ghostDown, border: `1px solid ${C.gold}` }} />
+                {t(lang, 'chart.ghostDown')}
+              </span>
+            </div>
+          )}
+          {frvp && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ color: C.green }}>■ {t(lang, 'chart.buyers')} {Math.round(frvp.buyPct * 100)}%</span>
+              <span style={{ color: C.red }}>■ {t(lang, 'chart.sellers')} {Math.round(frvp.sellPct * 100)}%</span>
+              <span style={{ color: C.gold }}>— POC</span>
+              {frvp.source === 'proxy' && <span style={{ color: '#8a6d1f' }}>{t(lang, 'chart.proxyVol')}</span>}
+            </div>
+          )}
         </div>
       )}
     </div>
   )
-      }
+}
