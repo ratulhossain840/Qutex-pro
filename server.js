@@ -1,217 +1,936 @@
+// ══════════════════════════════════════════════════════════════════
+//  QUTEX PRO — BACKEND v3
+//  • টেলিগ্রাম initData যাচাই (HMAC) — ফেক ইউজার/অ্যাডমিন আটকায়
+//  • পেমেন্ট: বিকাশ / নগদ / USDT (BEP20) — সব তথ্য Render ENV থেকে
+//  • অ্যাডমিন অ্যাপ্রুভ/রিজেক্ট (বট বাটন + অ্যাডমিন মিনি অ্যাপ)
+//  • মেয়াদ শেষের আগে ও পরে অটো নোটিফিকেশন (৩ দিন, ১ দিন, শেষ)
+//  • অ্যাডমিন ড্যাশবোর্ড API + সবাইকে ব্রডকাস্ট
+//  • ফ্রি ইউজারের দৈনিক লিমিট সার্ভারে গণনা
+// ══════════════════════════════════════════════════════════════════
 import express from 'express'
 import cors from 'cors'
-import fetch from 'node-fetch'
+import crypto from 'node:crypto'
 import { initializeApp, cert } from 'firebase-admin/app'
 import { getFirestore, FieldValue } from 'firebase-admin/firestore'
 
-// ── Firebase Admin (Render ENV থেকে base64 JSON) ─────────────
-const serviceAccount = JSON.parse(
-  Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_B64, 'base64').toString('utf8')
-)
+process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e))
+
+// ── ENV helpers ───────────────────────────────────────────────────
+const env = process.env
+const need = (k) => {
+  const v = (env[k] || '').trim()
+  if (!v) { console.error(`❌ Render ENV missing: ${k}`); process.exit(1) }
+  return v
+}
+const num = (v, d) => {
+  if (v === undefined || String(v).trim() === '') return d
+  const n = Number(v)
+  return Number.isFinite(n) ? n : d
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+const BOT_TOKEN = need('BOT_TOKEN')
+const ADMIN_IDS = need('ADMIN_TELEGRAM_ID').split(',').map((s) => s.trim()).filter(Boolean)
+
+let serviceAccount
+try {
+  serviceAccount = JSON.parse(Buffer.from(need('FIREBASE_SERVICE_ACCOUNT_B64'), 'base64').toString('utf8'))
+} catch {
+  console.error('❌ FIREBASE_SERVICE_ACCOUNT_B64 ঠিক নেই (base64 করা service-account JSON দিতে হবে)')
+  process.exit(1)
+}
 initializeApp({ credential: cert(serviceAccount) })
 const db = getFirestore()
 
-// ── Config ─────────────────────────────────────────────────────
-const BOT_TOKEN      = process.env.BOT_TOKEN
-const ADMIN_ID       = process.env.ADMIN_TELEGRAM_ID
-const WH_SECRET      = process.env.WEBHOOK_SECRET || 'masterai2024'
-const BASE_URL       = process.env.RENDER_EXTERNAL_URL || `http://localhost:5000`
+const ORIGINS = (env.FRONTEND_URL || '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean)
+const BASE_URL = (env.PUBLIC_URL || env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '')
 
-const app = express()
-app.use(cors())
-app.use(express.json())
+const CFG = {
+  subDays: num(env.SUB_DAYS, 30),
+  priceBdt: num(env.PRICE_BDT, 1500),
+  promoPriceBdt: num(env.PROMO_PRICE_BDT, 1000),
+  promoCode: (env.PROMO_CODE || '').trim().toUpperCase(),
+  priceUsdt: num(env.PRICE_USDT, 0),
+  promoPriceUsdt: num(env.PROMO_PRICE_USDT, 0),
+  bkash: (env.BKASH_NUMBER || '').trim(),
+  nagad: (env.NAGAD_NUMBER || '').trim(),
+  usdtAddress: (env.USDT_BEP20_ADDRESS || '').trim(),
+  freeDaily: num(env.FREE_DAILY_SIGNALS, 3),
+  channel: (env.CHANNEL_LINK || '').trim(),
+  group: (env.GROUP_LINK || '').trim(),
+  chat: (env.CHAT_LINK || '').trim(),
+  frontendUrl: ORIGINS[0] || '',
+  bscRpc: (env.BSC_RPC_URL || 'https://bsc-dataseed.binance.org/').trim(),
+}
+if (CFG.usdtAddress && !/^0x[a-fA-F0-9]{40}$/.test(CFG.usdtAddress)) {
+  console.warn('⚠️ USDT_BEP20_ADDRESS সঠিক নয় (0x + ৪০ হেক্স) — USDT বন্ধ থাকবে')
+  CFG.usdtAddress = ''
+}
+const USDT_BSC_CONTRACT = '0x55d398326f99059ff775485246999027b3197955'
+const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 
-// ── Telegram API helper ────────────────────────────────────────
-const tg = async (method, body) => {
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  return res.json()
+// webhook secret: ডিফল্ট/দুর্বল হলে টোকেন থেকে নিরাপদ সিক্রেট বানানো হয়
+const WH_SECRET = (() => {
+  const s = (env.WEBHOOK_SECRET || '').trim()
+  if (/^[A-Za-z0-9_-]{16,256}$/.test(s) && s !== 'masterai2024') return s
+  if (s) console.warn('⚠️ WEBHOOK_SECRET দুর্বল/অবৈধ (১৬+ অক্ষর; A-Z a-z 0-9 _ - ) — টোকেন থেকে নিরাপদ সিক্রেট বানানো হলো')
+  return crypto.createHash('sha256').update('wh:' + BOT_TOKEN).digest('hex').slice(0, 48)
+})()
+
+const methodsEnabled = () => [
+  CFG.bkash && 'bkash',
+  CFG.nagad && 'nagad',
+  CFG.usdtAddress && CFG.priceUsdt > 0 && 'usdt',
+].filter(Boolean)
+
+const METHOD_LABEL = { bkash: 'বিকাশ', nagad: 'নগদ', usdt: 'USDT (BEP20)' }
+
+const priceFor = (method, promoOk) => method === 'usdt'
+  ? { amount: promoOk && CFG.promoPriceUsdt > 0 ? CFG.promoPriceUsdt : CFG.priceUsdt, currency: 'USDT' }
+  : { amount: promoOk ? CFG.promoPriceBdt : CFG.priceBdt, currency: 'BDT' }
+
+// ── সময়/তারিখ ────────────────────────────────────────────────────
+const dhakaDate = () => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10)
+const fmtDate = (d, lang) => new Date(d).toLocaleDateString(lang === 'en' ? 'en-GB' : 'bn-BD', {
+  timeZone: 'Asia/Dhaka', day: 'numeric', month: 'long', year: 'numeric',
+})
+const toDate = (v) => (v && typeof v.toDate === 'function') ? v.toDate() : (v instanceof Date ? v : null)
+const iso = (v) => { const d = toDate(v); return d ? d.toISOString() : null }
+const DAY = 86400000
+
+// ── ইউজারকে পাঠানো বার্তা (বাংলা / English) ─────────────────────
+const M = {
+  bn: {
+    approved: (d) => `✅ <b>পেমেন্ট কনফার্ম!</b>\n\nআপনার প্রিমিয়াম সক্রিয় হয়েছে 🎉\nমেয়াদ: <b>${d}</b> পর্যন্ত`,
+    granted: (d) => `🎁 <b>প্রিমিয়াম সক্রিয় হয়েছে</b>\n\nমেয়াদ: <b>${d}</b> পর্যন্ত`,
+    rejected: () => `❌ <b>পেমেন্ট রিজেক্ট</b>\n\nআপনার পেমেন্ট যাচাই হয়নি। সঠিক তথ্য দিয়ে আবার পেমেন্ট করুন।`,
+    remind3: (d) => `⏰ <b>প্রিমিয়াম শেষ হতে ৩ দিনের কম বাকি</b>\n\nমেয়াদ শেষ: <b>${d}</b>\nএখন রিনিউ করলে বাকি দিনগুলোও যোগ হবে।`,
+    remind1: (d) => `⚠️ <b>প্রিমিয়াম কাল শেষ হচ্ছে</b>\n\nমেয়াদ শেষ: <b>${d}</b>\nসিগনাল চালু রাখতে আজই রিনিউ করুন।`,
+    expired: () => `⌛ <b>প্রিমিয়াম মেয়াদ শেষ</b>\n\nআপনাকে ফ্রি টায়ারে ফিরিয়ে আনা হয়েছে। আবার পেমেন্ট করলে প্রিমিয়াম ফিরে পাবেন।`,
+    disconnected: () => `⚠️ <b>প্রিমিয়াম অ্যাক্সেস বন্ধ</b>\n\nআপনার প্রিমিয়াম অ্যাক্সেস বন্ধ করা হয়েছে। আবার পেমেন্ট করলে ফিরে পাবেন।`,
+    welcome: () => `👋 <b>স্বাগতম!</b>\n\nনিচের বাটনে চেপে অ্যাপ খুলুন।`,
+    open: '🚀 অ্যাপ খুলুন',
+  },
+  en: {
+    approved: (d) => `✅ <b>Payment confirmed!</b>\n\nYour premium is now active 🎉\nValid until: <b>${d}</b>`,
+    granted: (d) => `🎁 <b>Premium activated</b>\n\nValid until: <b>${d}</b>`,
+    rejected: () => `❌ <b>Payment rejected</b>\n\nWe could not verify your payment. Please pay again with correct details.`,
+    remind3: (d) => `⏰ <b>Your premium ends in less than 3 days</b>\n\nExpires: <b>${d}</b>\nRenew now — remaining days will be added.`,
+    remind1: (d) => `⚠️ <b>Your premium ends tomorrow</b>\n\nExpires: <b>${d}</b>\nRenew today to keep your signals running.`,
+    expired: () => `⌛ <b>Premium expired</b>\n\nYou are back on the free tier. Pay again to get premium back.`,
+    disconnected: () => `⚠️ <b>Premium access removed</b>\n\nYour premium access was removed. Pay again to restore it.`,
+    welcome: () => `👋 <b>Welcome!</b>\n\nTap the button below to open the app.`,
+    open: '🚀 Open app',
+  },
+}
+const tr = (lang, key, ...a) => {
+  const v = (M[lang] || M.bn)[key]
+  return typeof v === 'function' ? v(...a) : v
 }
 
-// ── Health check ───────────────────────────────────────────────
-app.get('/', (req, res) => res.send('Master AI Backend Online ✅'))
-
-// ── Frontend থেকে payment notification ────────────────────────
-app.post('/api/notify-payment', async (req, res) => {
+// ── Telegram initData যাচাই (HMAC-SHA256) ────────────────────────
+// <initdata>
+function verifyInitData(initData, maxAgeSec = 86400) {
   try {
-    const { userId, name, username, method, senderNumber, amount, txId, promoCode } = req.body
-
-    if (!userId || !txId) return res.status(400).json({ ok: false, error: 'Missing fields' })
-
-    const promoLine = promoCode
-      ? `🎟️ প্রমো কোড: <code>${promoCode}</code>`
-      : `🎟️ প্রমো কোড: <i>No promo code</i>`
-
-    const msg =
-      `💳 <b>নতুন পেমেন্ট রিকোয়েস্ট</b>\n\n` +
-      `👤 নাম: <b>${name}</b>\n` +
-      `🆔 TG ID: <code>${userId}</code>\n` +
-      (username ? `📎 Username: @${username}\n` : ``) +
-      `💰 পরিমাণ: <b>৳${amount}</b>\n` +
-      `📱 মেথড: <b>${method}</b>\n` +
-      `☎️ প্রেরক নম্বর: <code>${senderNumber || 'N/A'}</code>\n` +
-      `🔑 TrxID: <code>${txId}</code>\n` +
-      `${promoLine}`
-
-    await tg('sendMessage', {
-      chat_id: ADMIN_ID,
-      text: msg,
-      parse_mode: 'HTML',
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '✅ কনফার্ম',    callback_data: `confirm:${userId}:${txId}` },
-            { text: '❌ রিজেক্ট',    callback_data: `reject:${userId}:${txId}` },
-          ],
-          [
-            { text: '👥 Check Users', callback_data: 'check_users' },
-          ],
-        ],
-      },
-    })
-
-    res.json({ ok: true })
-  } catch (e) {
-    console.error('notify-payment error:', e)
-    res.status(500).json({ ok: false, error: e.message })
+    if (!initData || typeof initData !== 'string' || initData.length > 8192) return null
+    const params = new URLSearchParams(initData)
+    const hash = params.get('hash')
+    if (!hash) return null
+    params.delete('hash')
+    const dcs = [...params.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n')
+    const secret = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest()
+    const calc = crypto.createHmac('sha256', secret).update(dcs).digest('hex')
+    const a = Buffer.from(calc, 'hex')
+    const b = Buffer.from(hash, 'hex')
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null
+    const authDate = Number(params.get('auth_date'))
+    if (!authDate || Date.now() / 1000 - authDate > maxAgeSec) return null
+    const user = JSON.parse(params.get('user') || 'null')
+    if (!user || !user.id) return null
+    return user
+  } catch {
+    return null
   }
+}
+// </initdata>
+
+// ── Telegram API ──────────────────────────────────────────────────
+async function tg(method, body) {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    })
+    return await res.json()
+  } catch (e) {
+    return { ok: false, error_code: 0, description: String(e?.message || e) }
+  }
+}
+
+async function send(chatId, text, extra = {}) {
+  const payload = { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra }
+  let r = await tg('sendMessage', payload)
+  if (!r.ok && r.error_code === 429) {
+    await sleep(((r.parameters && r.parameters.retry_after) || 1) * 1000 + 200)
+    r = await tg('sendMessage', payload)
+  }
+  if (!r.ok) console.warn(`sendMessage → ${chatId} ব্যর্থ:`, r.description)
+  return r
+}
+
+const userRef = (uid) => db.collection('users').doc(String(uid))
+
+function effectiveStatus(u, now = new Date()) {
+  if (!u) return 'free'
+  const exp = toDate(u.expiresAt)
+  const s = u.status || 'free'
+  if (s === 'approved') return exp && exp > now ? 'approved' : 'expired'
+  if (s === 'expired' || s === 'disconnected') return 'expired'
+  if (u.pendingPaymentId) return 'pending'
+  if (s === 'rejected') return 'rejected'
+  return 'free'
+}
+
+// ── Rate limiter (ছোট, নিজস্ব) ───────────────────────────────────
+function makeLimiter({ windowMs, max, keyFn }) {
+  const hits = new Map()
+  setInterval(() => {
+    const now = Date.now()
+    for (const [k, v] of hits) if (v.reset <= now) hits.delete(k)
+  }, windowMs).unref()
+  return (req, res, next) => {
+    const key = keyFn(req)
+    const now = Date.now()
+    let h = hits.get(key)
+    if (!h || h.reset <= now) { h = { n: 0, reset: now + windowMs }; hits.set(key, h) }
+    if (++h.n > max) return res.status(429).json({ ok: false, error: 'rate_limited' })
+    next()
+  }
+}
+const ipLimiter = makeLimiter({ windowMs: 60000, max: 150, keyFn: (req) => 'ip:' + req.ip })
+const payLimiter = makeLimiter({ windowMs: 600000, max: 8, keyFn: (req) => 'pay:' + req.uid })
+
+// ── Express ───────────────────────────────────────────────────────
+const app = express()
+app.set('trust proxy', 1)
+app.use(cors({
+  origin: ORIGINS.length ? (origin, cb) => cb(null, !origin || ORIGINS.includes(origin)) : true,
+}))
+app.use(express.json({ limit: '50kb' }))
+app.use((err, req, res, next) => {
+  if (err) return res.status(400).json({ ok: false, error: 'bad_json' })
+  next()
+})
+if (!ORIGINS.length) console.warn('⚠️ FRONTEND_URL সেট নেই — CORS সবার জন্য খোলা এবং টেলিগ্রামের অ্যাপ-বাটন কাজ করবে না')
+
+const ah = (fn) => (req, res, next) => fn(req, res, next).catch((e) => {
+  console.error(`${req.method} ${req.path} error:`, e)
+  if (!res.headersSent) res.status(500).json({ ok: false, error: 'server_error' })
 })
 
-// ── Telegram Webhook ───────────────────────────────────────────
-app.post(`/webhook/${WH_SECRET}`, async (req, res) => {
-  res.sendStatus(200) // Telegram-কে দ্রুত 200 দাও
+const auth = (req, res, next) => {
+  const user = verifyInitData(req.get('x-telegram-init-data'))
+  if (!user) return res.status(401).json({ ok: false, error: 'unauthorized' })
+  req.tgUser = user
+  req.uid = String(user.id)
+  next()
+}
+const adminOnly = (req, res, next) =>
+  ADMIN_IDS.includes(req.uid) ? next() : res.status(403).json({ ok: false, error: 'forbidden' })
 
-  const update = req.body
-  if (!update.callback_query) return
+app.get('/', (req, res) => res.send('Qutex Pro Backend Online ✅'))
+app.get('/health', (req, res) => res.json({ ok: true, t: Date.now() }))
 
-  const cb     = update.callback_query
-  const data   = cb.data
-  const chatId = cb.message.chat.id
-  const msgId  = cb.message.message_id
+// ── পাবলিক কনফিগ (পেমেন্ট নম্বর ইত্যাদি Render ENV থেকে) ─────────
+app.get('/api/config', ipLimiter, (req, res) => {
+  res.json({
+    ok: true,
+    methods: methodsEnabled(),
+    bkash: CFG.bkash,
+    nagad: CFG.nagad,
+    usdtAddress: CFG.usdtAddress,
+    usdtNetwork: 'BEP20',
+    priceBdt: CFG.priceBdt,
+    promoPriceBdt: CFG.promoPriceBdt,
+    priceUsdt: CFG.priceUsdt,
+    promoPriceUsdt: CFG.promoPriceUsdt > 0 ? CFG.promoPriceUsdt : CFG.priceUsdt,
+    promoEnabled: !!CFG.promoCode,
+    subDays: CFG.subDays,
+    freeDaily: CFG.freeDaily,
+    links: { channel: CFG.channel, group: CFG.group, chat: CFG.chat },
+  })
+})
 
-  const ack = (text) => tg('answerCallbackQuery', { callback_query_id: cb.id, text })
-  const editBtn = (label) => tg('editMessageReplyMarkup', {
-    chat_id: chatId, message_id: msgId,
-    reply_markup: { inline_keyboard: [[{ text: label, callback_data: 'done' }]] },
+// ── ইউজার: নিজের অবস্থা ──────────────────────────────────────────
+async function freeLeftFor(uid) {
+  const s = await db.collection('usage').doc(`${uid}_${dhakaDate()}`).get()
+  const used = s.exists ? (s.data().count || 0) : 0
+  return Math.max(0, CFG.freeDaily - used)
+}
+
+app.post('/api/me', ipLimiter, auth, ah(async (req, res) => {
+  const { uid, tgUser } = req
+  const ref = userRef(uid)
+  const snap = await ref.get()
+  const u = snap.exists ? snap.data() : null
+  const name = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(' ')
+  const username = tgUser.username || ''
+  const reqLang = ['bn', 'en'].includes(req.body?.lang) ? req.body.lang : null
+  const lang = reqLang || u?.lang || (String(tgUser.language_code || '').startsWith('bn') ? 'bn' : 'en')
+
+  const lastSeen = toDate(u?.lastSeen)
+  const stale = !lastSeen || Date.now() - lastSeen.getTime() > 30 * 60 * 1000
+  if (!u || u.name !== name || (u.username || '') !== username || u.lang !== lang || stale) {
+    const patch = { name, username, lang, lastSeen: FieldValue.serverTimestamp() }
+    if (!u) { patch.firstSeen = FieldValue.serverTimestamp(); patch.status = 'free' }
+    await ref.set(patch, { merge: true })
+  }
+
+  const now = new Date()
+  const status = effectiveStatus(u, now)
+  const exp = toDate(u?.expiresAt)
+  res.json({
+    ok: true,
+    status,
+    expiresAt: status === 'approved' && exp ? exp.toISOString() : null,
+    daysLeft: status === 'approved' && exp ? Math.max(0, Math.ceil((exp - now) / DAY)) : 0,
+    pendingPayment: !!u?.pendingPaymentId,
+    lang,
+    isAdmin: ADMIN_IDS.includes(uid),
+    freeLeft: status === 'approved' ? null : await freeLeftFor(uid),
+    freeLimit: CFG.freeDaily,
+  })
+}))
+
+app.post('/api/lang', ipLimiter, auth, ah(async (req, res) => {
+  const lang = req.body?.lang
+  if (!['bn', 'en'].includes(lang)) return res.status(400).json({ ok: false, error: 'invalid_lang' })
+  await userRef(req.uid).set({ lang }, { merge: true })
+  res.json({ ok: true })
+}))
+
+// ফ্রি ইউজারের একটি সিগনাল গণনা (প্রিমিয়াম হলে আনলিমিটেড)
+app.post('/api/usage/consume', ipLimiter, auth, ah(async (req, res) => {
+  const us = await userRef(req.uid).get()
+  if (effectiveStatus(us.exists ? us.data() : null) === 'approved') return res.json({ ok: true, unlimited: true })
+  const date = dhakaDate()
+  const ref = db.collection('usage').doc(`${req.uid}_${date}`)
+  const out = await db.runTransaction(async (t) => {
+    const s = await t.get(ref)
+    const c = s.exists ? (s.data().count || 0) : 0
+    if (c >= CFG.freeDaily) return { ok: false, left: 0 }
+    t.set(ref, { uid: req.uid, date, count: c + 1, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+    return { ok: true, left: CFG.freeDaily - c - 1 }
+  })
+  res.json({ ...out, limit: CFG.freeDaily })
+}))
+
+// ── প্রমো কোড যাচাই ──────────────────────────────────────────────
+app.post('/api/promo', ipLimiter, auth, (req, res) => {
+  const code = String(req.body?.code || '').trim().toUpperCase()
+  const valid = !!CFG.promoCode && code === CFG.promoCode
+  res.json({
+    ok: true,
+    valid,
+    priceBdt: valid ? CFG.promoPriceBdt : CFG.priceBdt,
+    priceUsdt: valid && CFG.promoPriceUsdt > 0 ? CFG.promoPriceUsdt : CFG.priceUsdt,
+  })
+})
+
+// ── USDT অন-চেইন যাচাই (BSC) ─────────────────────────────────────
+async function verifyUsdt(txHash, expectUsdt) {
+  try {
+    const r = await fetch(CFG.bscRpc, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getTransactionReceipt', params: [txHash] }),
+      signal: AbortSignal.timeout(9000),
+    })
+    const j = await r.json()
+    const rc = j.result
+    if (!rc) return { state: 'notfound' }
+    if (rc.status !== '0x1') return { state: 'failed' }
+    const me = CFG.usdtAddress.toLowerCase().slice(2)
+    let got = 0n
+    for (const l of rc.logs || []) {
+      if (String(l.address).toLowerCase() !== USDT_BSC_CONTRACT) continue
+      const tp = l.topics || []
+      if (String(tp[0]).toLowerCase() !== TRANSFER_TOPIC || tp.length < 3) continue
+      if (String(tp[2]).toLowerCase().endsWith(me)) got += BigInt(l.data)
+    }
+    if (got === 0n) return { state: 'no_transfer' }
+    const amount = Number(got / 10n ** 14n) / 10000 // BSC USDT = 18 decimals
+    return { state: amount + 0.0001 >= expectUsdt ? 'ok' : 'low', amount }
+  } catch {
+    return { state: 'error' }
+  }
+}
+
+const chainLine = (c, p) => {
+  if (!c) return null
+  const map = {
+    ok: `🔗 অন-চেইন: ✅ ${c.amount} USDT পাওয়া গেছে`,
+    low: `🔗 অন-চেইন: ⚠️ মাত্র ${c.amount} USDT (দরকার ${p.amount})`,
+    notfound: '🔗 অন-চেইন: ⏳ ট্রানজেকশন পাওয়া যায়নি (এখনো কনফার্ম হয়নি বা ভুল হ্যাশ)',
+    failed: '🔗 অন-চেইন: ❌ ট্রানজেকশন ব্যর্থ',
+    no_transfer: '🔗 অন-চেইন: ⚠️ আপনার ঠিকানায় USDT ট্রান্সফার নেই',
+    error: '🔗 অন-চেইন: যাচাই করা যায়নি',
+  }
+  return map[c.state] || null
+}
+
+// ── পেমেন্ট ───────────────────────────────────────────────────────
+const payId = (tx) => crypto.createHash('sha256').update(String(tx).trim().toLowerCase()).digest('hex').slice(0, 20)
+
+const pubPayment = (id, p) => ({
+  id,
+  userId: p.userId,
+  name: p.name,
+  username: p.username || '',
+  method: p.method,
+  sender: p.sender || '',
+  txId: p.txId,
+  amount: p.amount,
+  currency: p.currency,
+  promoCode: p.promoCode || '',
+  status: p.status,
+  createdAt: iso(p.createdAt),
+  decidedAt: iso(p.decidedAt),
+  chain: p.chain || null,
+})
+
+function adminPaymentText(p) {
+  return [
+    `💳 <b>নতুন পেমেন্ট রিকোয়েস্ট</b>`,
+    ``,
+    `👤 নাম: <b>${esc(p.name)}</b>`,
+    `🆔 TG ID: <code>${esc(p.userId)}</code>`,
+    p.username ? `📎 @${esc(p.username)}` : null,
+    `💰 পরিমাণ: <b>${esc(p.amount)} ${esc(p.currency)}</b>`,
+    `📱 মেথড: <b>${METHOD_LABEL[p.method] || esc(p.method)}</b>`,
+    p.sender ? `☎️ প্রেরক: <code>${esc(p.sender)}</code>` : null,
+    `🔑 TrxID: <code>${esc(p.txId)}</code>`,
+    p.promoCode ? `🎟️ প্রমো: <code>${esc(p.promoCode)}</code>` : `🎟️ প্রমো: নেই`,
+    chainLine(p.chain, p),
+  ].filter((x) => x !== null).join('\n')
+}
+
+const panelButton = () => CFG.frontendUrl
+  ? [{ text: '📊 অ্যাডমিন প্যানেল', web_app: { url: `${CFG.frontendUrl}/admin.html` } }]
+  : null
+
+async function notifyNewPayment(id) {
+  const ref = db.collection('payments').doc(id)
+  const s = await ref.get()
+  if (!s.exists) return
+  const p = s.data()
+  if (p.status !== 'pending') return
+  let chain = p.chain || null
+  if (p.method === 'usdt' && (!chain || chain.state === 'notfound' || chain.state === 'error')) {
+    chain = await verifyUsdt(p.txId, p.amount)
+    await ref.update({ chain })
+  }
+  const kb = [[
+    { text: '✅ কনফার্ম', callback_data: `ap:${id}` },
+    { text: '❌ রিজেক্ট', callback_data: `rj:${id}` },
+  ]]
+  const pb = panelButton()
+  if (pb) kb.push(pb)
+  const msgs = []
+  for (const a of ADMIN_IDS) {
+    const r = await send(a, adminPaymentText({ ...p, chain }), { reply_markup: { inline_keyboard: kb } })
+    if (r.ok) msgs.push({ chatId: a, messageId: r.result.message_id })
+  }
+  await ref.update({ notified: msgs.length > 0, adminMsgs: msgs, notifyTries: FieldValue.increment(1) })
+}
+
+async function markAdminMessages(p, label) {
+  for (const m of p.adminMsgs || []) {
+    await tg('editMessageReplyMarkup', {
+      chat_id: m.chatId,
+      message_id: m.messageId,
+      reply_markup: { inline_keyboard: [[{ text: label, callback_data: 'noop' }]] },
+    })
+  }
+}
+
+app.post('/api/payments', ipLimiter, auth, payLimiter, ah(async (req, res) => {
+  const { uid, tgUser } = req
+  const { method, senderNumber, txId, promoCode } = req.body || {}
+  if (!methodsEnabled().includes(method)) return res.status(400).json({ ok: false, error: 'invalid_method' })
+
+  const tx = String(txId || '').trim()
+  if (method === 'usdt' ? !/^0x[a-fA-F0-9]{64}$/.test(tx) : !/^[A-Za-z0-9]{6,24}$/.test(tx)) {
+    return res.status(400).json({ ok: false, error: 'invalid_txid' })
+  }
+
+  let sender = String(senderNumber || '').replace(/[\s-]/g, '')
+  if (method === 'usdt') {
+    if (sender && !/^0x[a-fA-F0-9]{40}$/.test(sender)) return res.status(400).json({ ok: false, error: 'invalid_sender' })
+  } else {
+    sender = sender.replace(/^\+?88/, '')
+    if (!/^01[3-9]\d{8}$/.test(sender)) return res.status(400).json({ ok: false, error: 'invalid_sender' })
+  }
+
+  const promoOk = !!CFG.promoCode && String(promoCode || '').trim().toUpperCase() === CFG.promoCode
+  const { amount, currency } = priceFor(method, promoOk)
+  const id = payId(tx)
+  const pref = db.collection('payments').doc(id)
+  const uref = userRef(uid)
+  const name = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(' ')
+  const username = tgUser.username || ''
+
+  const out = await db.runTransaction(async (t) => {
+    const ps = await t.get(pref)
+    if (ps.exists) return { dup: true, mine: ps.data().userId === uid, status: ps.data().status }
+    const us = await t.get(uref)
+    const u = us.exists ? us.data() : {}
+    if (u.pendingPaymentId) {
+      const pp = await t.get(db.collection('payments').doc(u.pendingPaymentId))
+      if (pp.exists && pp.data().status === 'pending') return { blocked: true }
+    }
+    t.set(pref, {
+      userId: uid, name, username, method, sender, txId: tx, amount, currency,
+      promoCode: promoOk ? CFG.promoCode : '', status: 'pending',
+      notified: false, notifyTries: 0, adminMsgs: [], chain: null,
+      createdAt: FieldValue.serverTimestamp(),
+    })
+    t.set(uref, { pendingPaymentId: id, name, username }, { merge: true })
+    return { created: true }
   })
 
-  // ── CONFIRM ─────────────────────────────────────────────────
-  if (data.startsWith('confirm:')) {
-    const [, userId, txId] = data.split(':')
-    try {
-      const expiresAt = new Date(Date.now() + 30 * 24 * 3600 * 1000)
-
-      await db.collection('users').doc(userId).set({
-        status:    'approved',
-        expiresAt,
-        approvedAt: FieldValue.serverTimestamp(),
-        lastTxId:  txId,
-      }, { merge: true })
-
-      await db.collection('payments').doc(txId).update({ status: 'approved' })
-
-      await ack('✅ কনফার্ম সফল!')
-      await editBtn('✅ কনফার্ম হয়েছে')
-
-      // ইউজারকে জানাও
-      await tg('sendMessage', {
-        chat_id: userId,
-        text: `✅ <b>পেমেন্ট কনফার্ম!</b>\n\nআপনার প্রিমিয়াম সাবস্ক্রিপশন সক্রিয় হয়েছে। 🎉\nমেয়াদ: ${expiresAt.toLocaleDateString('bn-BD')} পর্যন্ত`,
-        parse_mode: 'HTML',
-      }).catch(() => {})
-    } catch (e) {
-      await ack('❌ Error: ' + e.message)
-    }
-
-  // ── REJECT ──────────────────────────────────────────────────
-  } else if (data.startsWith('reject:')) {
-    const [, userId, txId] = data.split(':')
-    try {
-      await db.collection('payments').doc(txId).update({ status: 'rejected' })
-      await db.collection('users').doc(userId).set({ status: 'rejected' }, { merge: true })
-
-      await ack('❌ রিজেক্ট করা হয়েছে')
-      await editBtn('❌ রিজেক্ট হয়েছে')
-
-      await tg('sendMessage', {
-        chat_id: userId,
-        text: `❌ <b>পেমেন্ট রিজেক্ট</b>\n\nআপনার পেমেন্ট যাচাই হয়নি।\nসঠিক তথ্য দিয়ে আবার পেমেন্ট করুন।`,
-        parse_mode: 'HTML',
-      }).catch(() => {})
-    } catch (e) {
-      await ack('❌ Error')
-    }
-
-  // ── CHECK USERS ─────────────────────────────────────────────
-  } else if (data === 'check_users') {
-    try {
-      const snap = await db.collection('users').where('status', '==', 'approved').get()
-
-      if (snap.empty) {
-        await ack('কোনো active user নেই')
-        return
-      }
-
-      const users = snap.docs.map(d => ({ id: d.id, ...d.data() }))
-      await ack(`${users.length} জন active user`)
-
-      const lines = users.map(u => {
-        const exp = u.expiresAt?.toDate?.()?.toLocaleDateString('bn-BD') || 'N/A'
-        return `👤 <b>${u.name || 'N/A'}</b> | <code>${u.id}</code> | ${exp}`
-      }).join('\n')
-
-      const keyboard = users.map(u => ([
-        { text: `🔴 Disconnect: ${(u.name || u.id).slice(0, 20)}`, callback_data: `disconnect:${u.id}` },
-        { text: `🟢 Connected`, callback_data: 'noop' },
-      ]))
-
-      await tg('sendMessage', {
-        chat_id: chatId,
-        text: `👥 <b>Active Premium Users (${users.length} জন)</b>\n\n${lines}`,
-        parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: keyboard },
-      })
-    } catch (e) {
-      await ack('❌ Error: ' + e.message)
-    }
-
-  // ── DISCONNECT ──────────────────────────────────────────────
-  } else if (data.startsWith('disconnect:')) {
-    const [, userId] = data.split(':')
-    try {
-      await db.collection('users').doc(userId).update({
-        status:    'disconnected',
-        expiresAt: new Date(0),
-      })
-
-      await ack('🔴 Disconnect সফল!')
-
-      await tg('sendMessage', {
-        chat_id: userId,
-        text: `⚠️ <b>প্রিমিয়াম মেয়াদ শেষ</b>\n\nআপনার প্রিমিয়াম অ্যাক্সেস বন্ধ করা হয়েছে — এখন থেকে ফ্রি টায়ারে ফিরিয়ে আনা হয়েছে।\nআবার পেমেন্ট করলে প্রিমিয়াম ফিরে পাবেন।`,
-        parse_mode: 'HTML',
-      }).catch(() => {})
-    } catch (e) {
-      await ack('❌ Error')
-    }
-
-  } else if (data === 'noop') {
-    await ack('✅ এই ইউজার active আছে')
-
-  } else if (data === 'done') {
-    await ack('ok')
+  if (out.dup) {
+    if (out.mine) return res.json({ ok: true, duplicate: true, status: out.status })
+    return res.status(409).json({ ok: false, error: 'txid_used' })
   }
+  if (out.blocked) return res.status(409).json({ ok: false, error: 'already_pending' })
+
+  res.json({ ok: true })
+  notifyNewPayment(id).catch((e) => console.error('notifyNewPayment:', e))
+}))
+
+// অ্যাপ্রুভ / রিজেক্ট — বট-বাটন ও অ্যাডমিন অ্যাপ দুটোই এটা ব্যবহার করে
+async function decidePayment(id, action, deciderId) {
+  const pref = db.collection('payments').doc(id)
+  const out = await db.runTransaction(async (t) => {
+    const ps = await t.get(pref)
+    if (!ps.exists) return { error: 'not_found' }
+    const p = ps.data()
+    if (p.status !== 'pending') return { error: 'already', status: p.status, p }
+    const uref = userRef(p.userId)
+    const us = await t.get(uref)
+    const u = us.exists ? us.data() : {}
+    const now = new Date()
+    const lang = u.lang || 'bn'
+
+    if (action === 'approve') {
+      const cur = effectiveStatus(u, now) === 'approved' ? toDate(u.expiresAt) : null
+      const base = cur && cur > now ? cur : now
+      const expiresAt = new Date(base.getTime() + CFG.subDays * DAY)
+      t.update(pref, { status: 'approved', decidedAt: FieldValue.serverTimestamp(), decidedBy: String(deciderId) })
+      t.set(uref, {
+        status: 'approved', expiresAt, approvedAt: FieldValue.serverTimestamp(),
+        lastPaymentId: id, name: p.name, username: p.username || '',
+        pendingPaymentId: FieldValue.delete(),
+        remind3Sent: false, remind1Sent: false, expiredNotified: false,
+      }, { merge: true })
+      return { ok: true, p, lang, expiresAt }
+    }
+
+    t.update(pref, { status: 'rejected', decidedAt: FieldValue.serverTimestamp(), decidedBy: String(deciderId) })
+    const patch = { pendingPaymentId: FieldValue.delete() }
+    const eff = effectiveStatus({ ...u, pendingPaymentId: null }, now)
+    if (eff === 'free' || eff === 'rejected') patch.status = 'rejected'
+    t.set(uref, patch, { merge: true })
+    return { ok: true, p, lang }
+  })
+
+  if (out.error) return out
+  const r = await send(
+    out.p.userId,
+    action === 'approve' ? tr(out.lang, 'approved', fmtDate(out.expiresAt, out.lang)) : tr(out.lang, 'rejected'),
+  )
+  out.userNotified = !!r.ok
+  await markAdminMessages(out.p, action === 'approve' ? '✅ কনফার্ম হয়েছে' : '❌ রিজেক্ট হয়েছে')
+  return out
+}
+
+// ══════════════════════════════════════════════════════════════════
+//  অ্যাডমিন API (শুধু ADMIN_TELEGRAM_ID)
+// ══════════════════════════════════════════════════════════════════
+const adminChain = [ipLimiter, auth, adminOnly]
+
+app.post('/api/admin/dashboard', ...adminChain, ah(async (req, res) => {
+  const now = new Date()
+  const d30 = new Date(now.getTime() - 30 * DAY)
+
+  const countOf = async (q) => {
+    try { return (await q.count().get()).data().count } catch { return (await q.get()).size }
+  }
+  const [total, approvedSnap, expiredN, discN, pendSnap, paidSnap, recentSnap] = await Promise.all([
+    countOf(db.collection('users')),
+    db.collection('users').where('status', '==', 'approved').get(),
+    countOf(db.collection('users').where('status', '==', 'expired')),
+    countOf(db.collection('users').where('status', '==', 'disconnected')),
+    db.collection('payments').where('status', '==', 'pending').limit(50).get(),
+    db.collection('payments').where('status', '==', 'approved').limit(5000).get(),
+    db.collection('payments').orderBy('createdAt', 'desc').limit(10).get(),
+  ])
+
+  let active = 0, lapsed = 0
+  const soon = []
+  approvedSnap.forEach((d) => {
+    const u = d.data()
+    const exp = toDate(u.expiresAt)
+    if (exp && exp > now) {
+      active++
+      if (exp - now <= 7 * DAY) soon.push({ id: d.id, name: u.name || '', username: u.username || '', expiresAt: exp.toISOString() })
+    } else lapsed++
+  })
+  soon.sort((a, b) => a.expiresAt.localeCompare(b.expiresAt))
+
+  const rev = { bdt: 0, usdt: 0, bdt30: 0, usdt30: 0 }
+  paidSnap.forEach((d) => {
+    const p = d.data()
+    const key = p.currency === 'USDT' ? 'usdt' : 'bdt'
+    rev[key] += p.amount || 0
+    const at = toDate(p.decidedAt)
+    if (at && at >= d30) rev[key + '30'] += p.amount || 0
+  })
+
+  const pending = pendSnap.docs.map((d) => pubPayment(d.id, d.data()))
+  pending.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+
+  res.json({
+    ok: true,
+    totals: {
+      users: total,
+      active,
+      expired: expiredN + discN + lapsed,
+      free: Math.max(0, total - active - expiredN - discN - lapsed),
+      pendingPayments: pending.length,
+    },
+    revenue: rev,
+    expiringSoon: soon.slice(0, 15),
+    pending,
+    recent: recentSnap.docs.map((d) => pubPayment(d.id, d.data())),
+    subDays: CFG.subDays,
+  })
+}))
+
+app.post('/api/admin/payments', ...adminChain, ah(async (req, res) => {
+  const status = ['pending', 'approved', 'rejected'].includes(req.body?.status) ? req.body.status : 'all'
+  const q = status === 'all'
+    ? db.collection('payments').orderBy('createdAt', 'desc').limit(150)
+    : db.collection('payments').where('status', '==', status).limit(150)
+  const snap = await q.get()
+  const list = snap.docs.map((d) => pubPayment(d.id, d.data()))
+  list.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+  res.json({ ok: true, payments: list })
+}))
+
+app.post('/api/admin/decide', ...adminChain, ah(async (req, res) => {
+  const id = String(req.body?.id || '')
+  const action = req.body?.action
+  if (!/^[a-f0-9]{20}$/.test(id) || !['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ ok: false, error: 'bad_request' })
+  }
+  const r = await decidePayment(id, action, req.uid)
+  if (r.error === 'not_found') return res.status(404).json({ ok: false, error: 'not_found' })
+  if (r.error === 'already') return res.status(409).json({ ok: false, error: 'already', status: r.status })
+  res.json({ ok: true, userNotified: !!r.userNotified })
+}))
+
+app.post('/api/admin/users', ...adminChain, ah(async (req, res) => {
+  const filter = ['active', 'expired', 'pending', 'free', 'all'].includes(req.body?.filter) ? req.body.filter : 'all'
+  const search = String(req.body?.q || '').trim().toLowerCase()
+  const snap = await db.collection('users').limit(1500).get()
+  const now = new Date()
+  let list = snap.docs.map((d) => {
+    const u = d.data()
+    return {
+      id: d.id,
+      name: u.name || '',
+      username: u.username || '',
+      status: effectiveStatus(u, now),
+      expiresAt: iso(u.expiresAt),
+      lang: u.lang || 'bn',
+      lastSeen: iso(u.lastSeen),
+    }
+  })
+  if (filter === 'active') list = list.filter((u) => u.status === 'approved')
+  else if (filter === 'expired') list = list.filter((u) => u.status === 'expired')
+  else if (filter === 'pending') list = list.filter((u) => u.status === 'pending')
+  else if (filter === 'free') list = list.filter((u) => u.status === 'free' || u.status === 'rejected')
+  if (search) list = list.filter((u) => `${u.id} ${u.name} ${u.username}`.toLowerCase().includes(search))
+  list.sort((a, b) => String(b.lastSeen || '').localeCompare(String(a.lastSeen || '')))
+  res.json({ ok: true, users: list.slice(0, 300), total: list.length })
+}))
+
+app.post('/api/admin/user/disconnect', ...adminChain, ah(async (req, res) => {
+  const uid = String(req.body?.userId || '')
+  if (!/^\d{3,15}$/.test(uid)) return res.status(400).json({ ok: false, error: 'bad_request' })
+  const s = await userRef(uid).get()
+  if (!s.exists) return res.status(404).json({ ok: false, error: 'not_found' })
+  const lang = s.data().lang || 'bn'
+  await userRef(uid).set({ status: 'disconnected', expiresAt: new Date(0), expiredNotified: true }, { merge: true })
+  const r = await send(uid, tr(lang, 'disconnected'))
+  res.json({ ok: true, userNotified: !!r.ok })
+}))
+
+app.post('/api/admin/user/grant', ...adminChain, ah(async (req, res) => {
+  const uid = String(req.body?.userId || '')
+  const days = Math.floor(num(req.body?.days, 0))
+  if (!/^\d{3,15}$/.test(uid) || days < 1 || days > 365) return res.status(400).json({ ok: false, error: 'bad_request' })
+  const ref = userRef(uid)
+  const out = await db.runTransaction(async (t) => {
+    const s = await t.get(ref)
+    const u = s.exists ? s.data() : {}
+    const now = new Date()
+    const cur = effectiveStatus(u, now) === 'approved' ? toDate(u.expiresAt) : null
+    const base = cur && cur > now ? cur : now
+    const expiresAt = new Date(base.getTime() + days * DAY)
+    t.set(ref, {
+      status: 'approved', expiresAt, approvedAt: FieldValue.serverTimestamp(),
+      remind3Sent: false, remind1Sent: false, expiredNotified: false,
+    }, { merge: true })
+    return { expiresAt, lang: u.lang || 'bn' }
+  })
+  const r = await send(uid, tr(out.lang, 'granted', fmtDate(out.expiresAt, out.lang)))
+  res.json({ ok: true, expiresAt: out.expiresAt.toISOString(), userNotified: !!r.ok })
+}))
+
+// ── ব্রডকাস্ট ─────────────────────────────────────────────────────
+let broadcastRunning = false
+
+app.post('/api/admin/broadcast', ...adminChain, ah(async (req, res) => {
+  if (broadcastRunning) return res.status(409).json({ ok: false, error: 'busy' })
+  const text = String(req.body?.text || '').trim()
+  const audience = ['all', 'active', 'free', 'expired'].includes(req.body?.audience) ? req.body.audience : 'all'
+  if (!text || text.length > 3500) return res.status(400).json({ ok: false, error: 'invalid_text' })
+
+  const snap = await db.collection('users').get()
+  const now = new Date()
+  const ids = []
+  snap.forEach((d) => {
+    const s = effectiveStatus(d.data(), now)
+    const hit = audience === 'all'
+      || (audience === 'active' && s === 'approved')
+      || (audience === 'expired' && s === 'expired')
+      || (audience === 'free' && (s === 'free' || s === 'rejected' || s === 'pending'))
+    if (hit) ids.push(d.id)
+  })
+
+  const ref = db.collection('broadcasts').doc()
+  await ref.set({
+    text, audience, total: ids.length, sent: 0, failed: 0, status: 'running',
+    by: req.uid, createdAt: FieldValue.serverTimestamp(),
+  })
+  broadcastRunning = true
+  res.json({ ok: true, id: ref.id, total: ids.length })
+
+  ;(async () => {
+    let sent = 0, failed = 0
+    try {
+      for (let i = 0; i < ids.length; i++) {
+        const r = await send(ids[i], text, { parse_mode: undefined })
+        if (r.ok) sent++; else failed++
+        if ((i + 1) % 20 === 0) await ref.update({ sent, failed })
+        await sleep(45) // ~২২ মেসেজ/সেকেন্ড (টেলিগ্রাম লিমিটের নিচে)
+      }
+    } finally {
+      await ref.update({ sent, failed, status: 'done', finishedAt: FieldValue.serverTimestamp() }).catch(() => {})
+      broadcastRunning = false
+      await send(req.uid, `📣 ব্রডকাস্ট শেষ\n\n✅ পৌঁছেছে: <b>${sent}</b>\n❌ ব্যর্থ: <b>${failed}</b> (বট Start করেননি/ব্লক)`)
+    }
+  })().catch((e) => { console.error('broadcast error:', e); broadcastRunning = false })
+}))
+
+app.post('/api/admin/broadcast/status', ...adminChain, ah(async (req, res) => {
+  const id = String(req.body?.id || '')
+  if (!/^[A-Za-z0-9]{10,40}$/.test(id)) return res.status(400).json({ ok: false, error: 'bad_request' })
+  const s = await db.collection('broadcasts').doc(id).get()
+  if (!s.exists) return res.status(404).json({ ok: false, error: 'not_found' })
+  const b = s.data()
+  res.json({ ok: true, status: b.status, total: b.total, sent: b.sent, failed: b.failed })
+}))
+
+// ══════════════════════════════════════════════════════════════════
+//  টেলিগ্রাম webhook (বট)
+// ══════════════════════════════════════════════════════════════════
+const safeEq = (a, b) => {
+  const x = Buffer.from(String(a || ''))
+  const y = Buffer.from(String(b || ''))
+  return x.length === y.length && crypto.timingSafeEqual(x, y)
+}
+
+app.post(`/webhook/${WH_SECRET}`, (req, res) => {
+  if (!safeEq(req.get('x-telegram-bot-api-secret-token'), WH_SECRET)) return res.sendStatus(403)
+  res.sendStatus(200)
+  handleUpdate(req.body).catch((e) => console.error('update error:', e))
 })
 
-// ── Start + register webhook ───────────────────────────────────
-const PORT = process.env.PORT || 5000
+async function handleUpdate(u) {
+  if (u?.callback_query) return onCallback(u.callback_query)
+  if (u?.message?.text) return onMessage(u.message)
+}
+
+async function onMessage(m) {
+  if (m.chat?.type !== 'private' || !m.from) return
+  const from = String(m.from.id)
+  const text = String(m.text || '').trim()
+  const isAdmin = ADMIN_IDS.includes(from)
+
+  if (/^\/start(@\w+)?(\s|$)/.test(text)) {
+    const s = await userRef(from).get()
+    const lang = s.exists && s.data().lang ? s.data().lang : (String(m.from.language_code || '').startsWith('bn') ? 'bn' : 'en')
+    await userRef(from).set({
+      botStarted: true,
+      name: [m.from.first_name, m.from.last_name].filter(Boolean).join(' '),
+      username: m.from.username || '',
+      lang,
+      ...(s.exists ? {} : { status: 'free', firstSeen: FieldValue.serverTimestamp() }),
+    }, { merge: true })
+    const extra = CFG.frontendUrl
+      ? { reply_markup: { inline_keyboard: [[{ text: tr(lang, 'open'), web_app: { url: CFG.frontendUrl } }]] } }
+      : {}
+    await send(m.chat.id, tr(lang, 'welcome'), extra)
+    return
+  }
+
+  if (isAdmin && /^\/(admin|panel)(@\w+)?(\s|$)/.test(text)) {
+    const pb = panelButton()
+    await send(
+      m.chat.id,
+      pb ? '📊 <b>অ্যাডমিন প্যানেল</b>' : '⚠️ FRONTEND_URL সেট নেই — Render ENV-এ দিন।',
+      pb ? { reply_markup: { inline_keyboard: [pb] } } : {},
+    )
+  }
+}
+
+async function onCallback(cb) {
+  const ack = (text, alert = false) => tg('answerCallbackQuery', { callback_query_id: cb.id, text, show_alert: alert })
+  const fromId = String(cb.from?.id)
+  if (!ADMIN_IDS.includes(fromId)) return ack('⛔ অনুমতি নেই', true)
+
+  const data = String(cb.data || '')
+  const m = /^(ap|rj):([a-f0-9]{20})$/.exec(data)
+  if (!m) return ack('ok')
+
+  const action = m[1] === 'ap' ? 'approve' : 'reject'
+  const r = await decidePayment(m[2], action, fromId)
+
+  if (r.error === 'not_found') return ack('❌ পেমেন্ট পাওয়া যায়নি', true)
+  if (r.error === 'already') {
+    await ack(`ℹ️ আগেই প্রসেস হয়েছে (${r.status})`)
+    if (cb.message) {
+      await tg('editMessageReplyMarkup', {
+        chat_id: cb.message.chat.id,
+        message_id: cb.message.message_id,
+        reply_markup: { inline_keyboard: [[{ text: r.status === 'approved' ? '✅ কনফার্ম হয়েছে' : '❌ রিজেক্ট হয়েছে', callback_data: 'noop' }]] },
+      })
+    }
+    return
+  }
+  await ack(action === 'approve' ? '✅ কনফার্ম সফল' : '❌ রিজেক্ট করা হয়েছে')
+  if (!r.userNotified) {
+    await send(
+      fromId,
+      `⚠️ ইউজার <code>${esc(r.p.userId)}</code> (${esc(r.p.name)})-কে বার্তা পাঠানো যায়নি — সম্ভবত বট Start করেননি বা ব্লক করেছেন।\nঅ্যাপে তার স্ট্যাটাস ঠিকই আপডেট হয়েছে।`,
+    )
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+//  ব্যাকগ্রাউন্ড কাজ: মেয়াদ নোটিফিকেশন + আটকে থাকা পেমেন্ট নোটিফিকেশন
+// ══════════════════════════════════════════════════════════════════
+let jobRunning = false
+async function expiryJob() {
+  if (jobRunning) return
+  jobRunning = true
+  try {
+    const now = new Date()
+    const snap = await db.collection('users').where('status', '==', 'approved').get()
+    for (const d of snap.docs) {
+      const u = d.data()
+      const exp = toDate(u.expiresAt)
+      if (!exp) continue
+      const left = exp.getTime() - now.getTime()
+      const lang = u.lang || 'bn'
+
+      if (left <= 0) {
+        if (!u.expiredNotified) {
+          await d.ref.set({ status: 'expired', expiredNotified: true }, { merge: true })
+          await send(d.id, tr(lang, 'expired'))
+        } else {
+          await d.ref.set({ status: 'expired' }, { merge: true })
+        }
+      } else if (left <= DAY) {
+        if (!u.remind1Sent) {
+          await d.ref.set({ remind1Sent: true, remind3Sent: true }, { merge: true })
+          await send(d.id, tr(lang, 'remind1', fmtDate(exp, lang)))
+        }
+      } else if (left <= 3 * DAY) {
+        if (!u.remind3Sent) {
+          await d.ref.set({ remind3Sent: true }, { merge: true })
+          await send(d.id, tr(lang, 'remind3', fmtDate(exp, lang)))
+        }
+      }
+      await sleep(60)
+    }
+
+    // অ্যাডমিনকে নোটিফিকেশন যায়নি এমন পেন্ডিং পেমেন্ট আবার চেষ্টা
+    const pend = await db.collection('payments').where('status', '==', 'pending').limit(50).get()
+    for (const d of pend.docs) {
+      const p = d.data()
+      if (p.notified === false && (p.notifyTries || 0) < 10) await notifyNewPayment(d.id)
+    }
+  } catch (e) {
+    console.error('expiryJob error:', e)
+  } finally {
+    jobRunning = false
+  }
+}
+
+// ── Start ─────────────────────────────────────────────────────────
+const PORT = num(env.PORT, 5000)
 app.listen(PORT, async () => {
   console.log(`✅ Server running on port ${PORT}`)
-  if (process.env.NODE_ENV === 'production' && BOT_TOKEN) {
-    const result = await tg('setWebhook', { url: `${BASE_URL}/webhook/${WH_SECRET}` })
-    console.log('Webhook:', result.description)
+
+  if (BASE_URL.startsWith('https://')) {
+    const r = await tg('setWebhook', {
+      url: `${BASE_URL}/webhook/${WH_SECRET}`,
+      secret_token: WH_SECRET,
+      allowed_updates: ['message', 'callback_query'],
+    })
+    console.log('Webhook:', r.ok ? 'OK' : r.description)
+
+    if (CFG.frontendUrl) {
+      await tg('setChatMenuButton', {
+        menu_button: { type: 'web_app', text: 'Open App', web_app: { url: CFG.frontendUrl } },
+      })
+      for (const a of ADMIN_IDS) {
+        await tg('setChatMenuButton', {
+          chat_id: a,
+          menu_button: { type: 'web_app', text: '📊 Admin', web_app: { url: `${CFG.frontendUrl}/admin.html` } },
+        })
+      }
+    }
+  } else {
+    console.warn('⚠️ PUBLIC_URL/RENDER_EXTERNAL_URL (https) নেই — webhook সেট হয়নি, অ্যাডমিন বাটন কাজ করবে না')
+  }
+
+  setTimeout(expiryJob, 15000)
+  setInterval(expiryJob, 5 * 60 * 1000)
+
+  // Render ফ্রি সার্ভার ১৫ মিনিট নিষ্ক্রিয় থাকলে ঘুমিয়ে যায় — নিজেকে জাগিয়ে রাখি
+  if (BASE_URL.startsWith('https://') && env.KEEP_ALIVE !== 'false') {
+    setInterval(() => { fetch(`${BASE_URL}/health`).catch(() => {}) }, 9 * 60 * 1000).unref?.()
   }
 })
