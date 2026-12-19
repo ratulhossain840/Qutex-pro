@@ -1,389 +1,456 @@
-// ══════════════════════════════════════════════════════════
-//   GEMINI GHOST-CANDLE PREDICTOR — v3 (দ্রুত ও সময়-সীমাবদ্ধ)
+// FILE: geminiEngine.js
+// PATH: src/geminiEngine.js
 //
-//   v3 ফিক্স (১-২ মিনিট দেরির কারণ ঠিক করা হয়েছে):
-//   1. মোট সময়সীমা (TOTAL_BUDGET_MS = ৭ সেকেন্ড): এর বেশি লাগলে সরাসরি বন্ধ
-//   2. প্রতিটি রিকোয়েস্ট AbortController দিয়ে সত্যিকার অর্থে বাতিল হয়
-//      (আগে App টাইমআউট দিলেও ব্যাকগ্রাউন্ডে চলতে থাকত ও কোটা খেত)
-//   3. প্রতি মডেলে সর্বোচ্চ ৪.৫ সেকেন্ড; একই মডেলে আর রিট্রাই নয়
-//   4. সর্বোচ্চ ৩টি মডেল চেষ্টা; ধীর/ব্যর্থ মডেল কিছুক্ষণ স্কিপ
-//   5. maxOutputTokens ২০৪৮ (thinking টোকেনে উত্তর কেটে যেত)
-//   6. Candle 2-এর OPEN সবসময় Candle 1-এর CLOSE (কোডে জোর করে)
-// ══════════════════════════════════════════════════════════
+// GEMINI GHOST-CANDLE PREDICTOR — v4 (১–৪টি ইউজার-key, অটো-ফলব্যাক, ৩–৪ সেকেন্ড লক্ষ্য)
+//
+// কী বদলেছে:
+//  1. ইউজার সেটিংসে ১–৪টি Gemini key দেয়। key গুলো ব্রাউজারেই থাকে, সার্ভারে যায় না।
+//     একটি key-র কোটা শেষ/ভুল হলে নিজে পরের key-তে যায় (per-key + per-model cooldown)।
+//  2. Hedged request: প্রথম কল HEDGE_MS-এর মধ্যে না ফিরলে পরের key/মডেল সমান্তরালে ছাড়ে;
+//     যে আগে বৈধ উত্তর দেয় সেটিই নেয়, বাকিগুলো বাতিল (AbortController)।
+//  3. মডেল তালিকা ব্যাকগ্রাউন্ডে আনা হয় (সিগনাল আটকায় না) + localStorage ক্যাশ।
+//     সবচেয়ে নতুন flash (3.5+ সহ) আগে, তারপর flash-lite। ডেডিকেটেড ফলব্যাক: *-latest অ্যালিয়াস।
+//  4. মোট সময় ~৩.২ সেকেন্ড। না পারলে ইঞ্জিন-ভিত্তিক ghost candle (ok:false) — সিগনাল কখনো আটকায় না।
+//  5. Candle 2-এর open সবসময় Candle 1-এর close; অসম্ভব/উদ্ভট দাম (ATR-এর বহুগুণ) বাতিল।
+//  6. ghost-এর দিক ইঞ্জিনের সিগনালের সাথে না মিললে agrees:false।
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta'
 
-// ListModels কাজ না করলে এই তালিকা (ভালো → সাধারণ)
+// তালিকা না পেলে (ভালো → সাধারণ)। 404 হলে মডেলটি ৩০ মিনিট বাদ।
 const PREFERRED_MODELS = [
+  'gemini-flash-latest',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
   'gemini-3.6-flash',
   'gemini-3.5-flash',
+  'gemini-flash-lite-latest',
   'gemini-3.1-flash-lite',
   'gemini-3-flash-preview',
   'gemini-2.5-flash',
-  'gemini-3.1-pro-preview',
 ]
 
-const TOTAL_BUDGET_MS = 7000   // পুরো প্রেডিকশনের সর্বোচ্চ সময়
-const PER_MODEL_MS = 4500      // এক মডেলকে সর্বোচ্চ সময়
-const LIST_TIMEOUT_MS = 2500   // মডেল তালিকা আনার সর্বোচ্চ সময়
-const MIN_REMAINING_MS = 1500  // এর কম বাকি থাকলে নতুন মডেল ধরবো না
-const MAX_MODELS_TRIED = 3
+const DEFAULT_BUDGET_MS = 3200
+const PER_CALL_MS = 3000
+const HEDGE_MS = 1300
+const MAX_PAIRS = 6
+const LIST_TTL = 6 * 60 * 60 * 1000
+const LS_KEY = 'qx_gemini_models_v2'
 
-const MODEL_LIST_TTL = 30 * 60 * 1000
-const COOLDOWN_TEMP = 60 * 1000        // 503/429/500
-const COOLDOWN_SLOW = 2 * 60 * 1000    // টাইমআউট (ধীর মডেল)
-const COOLDOWN_GONE = 30 * 60 * 1000   // 404
+const CD = { TEMP: 45e3, SLOW: 90e3, QUOTA: 90e3, DAY: 60 * 60e3, DEAD_KEY: 10 * 60e3, GONE: 30 * 60e3 }
 
+const cooldown = new Map() // 'KM|kid|model' | 'K|kid' | 'M|model' → মেয়াদ (ms)
+const noThink = new Set()
 let modelCache = { at: 0, list: null }
-const cooldown = new Map()
+let listInflight = false
+let rr = 0
 let lastWorking = null
 
-// ─────────────────────────────────────────────
-// সাহায্যকারী: টাইমআউটসহ fetch (সত্যিকারের বাতিল)
-// ─────────────────────────────────────────────
-async function timedFetchJson(url, options, ms) {
+// ──────────────────────────────────────────────
+// ছোট হেল্পার
+// ──────────────────────────────────────────────
+const lsGet = () => { try { return JSON.parse(localStorage.getItem(LS_KEY) || 'null') } catch { return null } }
+const lsSet = (v) => { try { localStorage.setItem(LS_KEY, JSON.stringify(v)) } catch { /* ignore */ } }
+
+const kidOf = (k) => { let h = 5381; for (let i = 0; i < k.length; i++) h = ((h << 5) + h + k.charCodeAt(i)) | 0; return (h >>> 0).toString(36) }
+const isCool = (id) => (cooldown.get(id) || 0) > Date.now()
+const setCool = (id, ms) => cooldown.set(id, Date.now() + ms)
+
+export function cleanKeys(keys) {
+  const arr = Array.isArray(keys) ? keys : typeof keys === 'string' ? [keys] : []
+  const out = []
+  for (const k of arr) {
+    const s = String(k || '').trim()
+    if (s.length >= 20 && s.length <= 80 && /^[A-Za-z0-9_-]+$/.test(s) && !out.includes(s)) out.push(s)
+    if (out.length === 4) break
+  }
+  return out
+}
+
+async function timedFetch(url, options, ms, outerSignal) {
   const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), ms)
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, ms)
+  const onAbort = () => ctrl.abort()
+  if (outerSignal) {
+    if (outerSignal.aborted) ctrl.abort()
+    else outerSignal.addEventListener('abort', onAbort, { once: true })
+  }
   try {
     const res = await fetch(url, { ...options, signal: ctrl.signal })
     const data = await res.json().catch(() => ({}))
     return { res, data }
+  } catch (e) {
+    e.timedOut = timedOut
+    throw e
   } finally {
     clearTimeout(timer)
+    if (outerSignal) outerSignal.removeEventListener('abort', onAbort)
   }
 }
 
-// ─────────────────────────────────────────────
-// ১) মডেল তালিকা
-// ─────────────────────────────────────────────
-async function getModelChain(key) {
-  const now = Date.now()
-  if (!modelCache.list || now - modelCache.at > MODEL_LIST_TTL) {
-    try {
-      const { res, data } = await timedFetchJson(
-        `${API_BASE}/models?pageSize=200&key=${encodeURIComponent(key)}`,
-        {},
-        LIST_TIMEOUT_MS
-      )
-      if (res.ok && Array.isArray(data.models)) {
-        modelCache = {
-          at: now,
-          list: data.models
-            .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
-            .map(m => m.name.replace(/^models\//, '')),
-        }
-      } else {
-        modelCache = { at: now - MODEL_LIST_TTL + 60 * 1000, list: null } // ১ মিনিট পরে আবার
-      }
-    } catch {
-      modelCache = { at: now - MODEL_LIST_TTL + 60 * 1000, list: null }
-    }
-  }
+// ──────────────────────────────────────────────
+// মডেল তালিকা: কখনো সিগনাল আটকায় না
+// ──────────────────────────────────────────────
+const EXCLUDE = /image|tts|live|audio|thinking|exp|robotics|computer|embedding|learnlm|gemma|vision|aqa/i
 
-  const available = modelCache.list
-  if (!available) return PREFERRED_MODELS.slice()
-
-  const flash = available
-    .map(name => {
-      const m = name.match(/^gemini-(\d+(?:\.\d+)?)-flash(-lite)?$/)
-      return m ? { name, ver: parseFloat(m[1]), lite: !!m[2] } : null
+function buildChain(list) {
+  if (!Array.isArray(list) || !list.length) return PREFERRED_MODELS.slice()
+  const items = list
+    .map((name) => {
+      const m = name.match(/^gemini-(\d+(?:\.\d+)?)-flash(-lite)?(-preview.*)?$/)
+      if (!m || EXCLUDE.test(name)) return null
+      return { name, ver: parseFloat(m[1]), lite: !!m[2], prev: !!m[3] }
     })
     .filter(Boolean)
-    .sort((a, b) => b.ver - a.ver || Number(a.lite) - Number(b.lite))
-    .map(x => x.name)
-
-  const extras = PREFERRED_MODELS.filter(n => available.includes(n) && !flash.includes(n))
-  const chain = [...flash, ...extras]
-  return chain.length ? chain : PREFERRED_MODELS.slice()
+    .sort((a, b) => b.ver - a.ver || Number(a.lite) - Number(b.lite) || Number(a.prev) - Number(b.prev))
+  const full = items.filter((x) => !x.lite).map((x) => x.name)
+  const lite = items.filter((x) => x.lite).map((x) => x.name)
+  // সবচেয়ে নতুন flash, তারপর সবচেয়ে নতুন lite (দ্রুত বিকল্প), তারপর বাকি
+  const ordered = []
+  if (full[0]) ordered.push(full[0])
+  if (lite[0]) ordered.push(lite[0])
+  for (const n of [...full.slice(1), ...lite.slice(1)]) ordered.push(n)
+  for (const n of ['gemini-flash-latest', 'gemini-flash-lite-latest']) if (list.includes(n) && !ordered.includes(n)) ordered.push(n)
+  return ordered.length ? ordered : PREFERRED_MODELS.slice()
 }
 
-// ─────────────────────────────────────────────
-// ২) এরর ব্যাখ্যা (বাংলা)
-// ─────────────────────────────────────────────
-function explainError(status, message = '') {
-  const m = String(message).toLowerCase()
-
-  if (status === 'TIMEOUT') return {
-    fatal: false,
-    cause: 'Gemini সময়মতো উত্তর দেয়নি (ধীর সার্ভার)',
-    fix: 'কিছু করতে হবে না, ইঞ্জিনের সিগনালই ব্যবহার হচ্ছে; বারবার হলে বিলিং চালু (Paid tier) করুন',
+function currentChain() {
+  if (!modelCache.list) {
+    const s = lsGet()
+    if (s && Array.isArray(s.list) && Date.now() - s.at < LIST_TTL) modelCache = s
   }
-  if (status === 'NETWORK') return {
-    fatal: false,
-    cause: 'Gemini সার্ভারে পৌঁছানো যায়নি (ইন্টারনেট/নেটওয়ার্ক সমস্যা)',
-    fix: 'ইন্টারনেট বা VPN চেক করুন, অ্যাড-ব্লকার বন্ধ করে আবার চেষ্টা করুন',
-  }
-  if (status === 400 && (m.includes('api key') || m.includes('api_key'))) return {
-    fatal: true,
-    cause: 'আপনার Gemini API Key ভুল বা মেয়াদ শেষ',
-    fix: 'aistudio.google.com/apikey থেকে নতুন key নিয়ে অ্যাপে বসান',
-  }
-  if (status === 400 && m.includes('location')) return {
-    fatal: true,
-    cause: 'আপনার দেশ/অঞ্চল থেকে এই API ব্যবহার করা যাচ্ছে না',
-    fix: 'সাপোর্টেড লোকেশনের সার্ভার বা VPN ব্যবহার করুন',
-  }
-  if (status === 400) return {
-    fatal: false,
-    cause: 'রিকোয়েস্টের ফরম্যাটে সমস্যা (400)',
-    fix: 'কনসোলে এরর মেসেজ দেখুন: ' + message.slice(0, 80),
-  }
-  if (status === 401 || status === 403) return {
-    fatal: true,
-    cause: 'API Key-র অনুমতি নেই (401/403): key সীমাবদ্ধ বা Generative Language API চালু নেই',
-    fix: 'AI Studio-তে key-র restriction চেক করুন; দরকারে নতুন key বানান',
-  }
-  if (status === 404) return {
-    fatal: false,
-    cause: 'এই মডেলটি Google বন্ধ করেছে বা নাম বদলেছে (404)',
-    fix: 'কোড অটো পরের মডেলে গেছে; সব মডেলে এলে PREFERRED_MODELS আপডেট করুন',
-  }
-  if (status === 429) return {
-    fatal: false,
-    cause: 'কোটা/রেট-লিমিট শেষ (429)',
-    fix: 'কল কমান, অথবা AI Studio-তে বিলিং চালু করুন',
-  }
-  if (status === 500 || status === 503 || status === 504) return {
-    fatal: false,
-    cause: 'Google-এর সার্ভারে এখন লোড বেশি (' + status + '), আপনার কোডের ভুল নয়',
-    fix: 'অপেক্ষা করুন; বারবার হলে Paid tier নিন',
-  }
-  if (status === 'BLOCKED') return {
-    fatal: false,
-    cause: 'Gemini নিরাপত্তা ফিল্টারে উত্তর আটকে দিয়েছে',
-    fix: 'প্রম্পটে নিরপেক্ষ ভাষা ব্যবহার করুন',
-  }
-  if (status === 'EMPTY' || status === 'BAD_FORMAT') return {
-    fatal: false,
-    cause: 'Gemini উত্তর দিয়েছে কিন্তু ফরম্যাট ভুল বা অসম্পূর্ণ',
-    fix: 'সাধারণত অস্থায়ী',
-  }
-  return {
-    fatal: false,
-    cause: 'অজানা এরর: ' + String(message).slice(0, 80),
-    fix: 'ব্রাউজার কনসোলে বিস্তারিত দেখুন',
-  }
+  return buildChain(modelCache.list)
 }
 
-// ─────────────────────────────────────────────
-// ৩) একটি মডেলে কল (সময়সীমাসহ)
-// ─────────────────────────────────────────────
-async function callModel(model, key, baseBody, ms) {
-  const url = `${API_BASE}/models/${model}:generateContent?key=${encodeURIComponent(key)}`
-  const startedAt = Date.now()
-
-  const attempt = async (withThinking) => {
-    const remaining = ms - (Date.now() - startedAt)
-    if (remaining < 500) return { ok: false, status: 'TIMEOUT', message: 'time budget exhausted' }
-
-    const body = JSON.parse(JSON.stringify(baseBody))
-    if (withThinking) {
-      // thinking টোকেন আউটপুট ও সময় খায় — যতটা সম্ভব কমানো
-      if (/^gemini-3/.test(model)) body.generationConfig.thinkingConfig = { thinkingLevel: 'low' }
-      else if (/^gemini-2\.5-flash/.test(model)) body.generationConfig.thinkingConfig = { thinkingBudget: 0 }
-    }
-
+// ব্যাকগ্রাউন্ডে তালিকা হালনাগাদ (await করা হয় না)
+export function warmUp(keys) {
+  const ks = cleanKeys(keys)
+  if (!ks.length || listInflight) return
+  if (modelCache.list && Date.now() - modelCache.at < LIST_TTL) return
+  listInflight = true
+  ;(async () => {
     try {
-      const { res, data } = await timedFetchJson(
-        url,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
-        remaining
-      )
-      if (res.ok && !data.error) return { ok: true, data }
-      return { ok: false, status: res.status, message: data?.error?.message || `HTTP ${res.status}` }
-    } catch (e) {
-      if (e?.name === 'AbortError') return { ok: false, status: 'TIMEOUT', message: 'aborted after ' + ms + 'ms' }
-      return { ok: false, status: 'NETWORK', message: e?.message || 'network' }
+      for (const k of ks) {
+        try {
+          const { res, data } = await timedFetch(`${API_BASE}/models?pageSize=200&key=${encodeURIComponent(k)}`, {}, 4000)
+          if (res.ok && Array.isArray(data.models)) {
+            const list = data.models
+              .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+              .map((m) => m.name.replace(/^models\//, ''))
+            modelCache = { at: Date.now(), list }
+            lsSet(modelCache)
+            return
+          }
+        } catch { /* পরের key */ }
+      }
+    } finally {
+      listInflight = false
     }
-  }
-
-  let r = await attempt(true)
-  // মডেল thinkingConfig না বুঝলে ছাড়া আবার (বাকি সময়ের মধ্যে)
-  if (!r.ok && r.status === 400 && /think/i.test(r.message)) r = await attempt(false)
-  return r
+  })()
 }
 
-// ─────────────────────────────────────────────
-// ৪) উত্তর পার্স ও যাচাই
-// ─────────────────────────────────────────────
-function parsePrediction(data, decimals) {
+// সেটিংসের "টেস্ট" বাটনের জন্য
+export async function testGeminiKey(key) {
+  const k = String(key || '').trim()
+  if (!k) return { ok: false, status: 'EMPTY' }
+  try {
+    const { res, data } = await timedFetch(`${API_BASE}/models?pageSize=1&key=${encodeURIComponent(k)}`, {}, 7000)
+    if (res.ok) return { ok: true, status: 200 }
+    return { ok: false, status: res.status, message: data?.error?.message || '' }
+  } catch (e) {
+    return { ok: false, status: e?.timedOut ? 'TIMEOUT' : 'NETWORK' }
+  }
+}
+
+// ──────────────────────────────────────────────
+// এরর → দ্বিভাষিক ব্যাখ্যা
+// ──────────────────────────────────────────────
+const EXPLAIN = {
+  NO_KEY: { bn: 'Gemini API Key দেওয়া নেই (Settings-এ দিন)', en: 'No Gemini API key set (add one in Settings)' },
+  KEY: { bn: 'Gemini API Key ভুল/বন্ধ বা অনুমতি নেই', en: 'Gemini API key is invalid, disabled or not permitted' },
+  QUOTA: { bn: 'সব key-র কোটা/রেট-লিমিট শেষ', en: 'All keys hit their quota / rate limit' },
+  SLOW: { bn: 'Gemini সময়মতো উত্তর দেয়নি', en: 'Gemini did not answer in time' },
+  NET: { bn: 'Gemini সার্ভারে পৌঁছানো যায়নি (নেটওয়ার্ক)', en: 'Could not reach Gemini (network)' },
+  BUSY: { bn: 'Google সার্ভারে এখন লোড বেশি', en: 'Google servers are busy right now' },
+  FORMAT: { bn: 'Gemini-র উত্তরের ফরম্যাট ভুল ছিল', en: 'Gemini returned a malformed answer' },
+  BLOCKED: { bn: 'Gemini নিরাপত্তা ফিল্টারে আটকেছে', en: 'Blocked by the Gemini safety filter' },
+  REGION: { bn: 'আপনার অঞ্চল থেকে Gemini API ব্যবহার করা যাচ্ছে না', en: 'Gemini API is not available in your region' },
+  MODEL: { bn: 'মডেল পাওয়া যায়নি (Google বন্ধ/নাম বদলেছে)', en: 'Model not found (retired or renamed)' },
+  UNKNOWN: { bn: 'অজানা এরর', en: 'Unknown error' },
+}
+
+function classify(status, message = '') {
+  const m = String(message).toLowerCase()
+  if (status === 'TIMEOUT') return 'SLOW'
+  if (status === 'NETWORK') return 'NET'
+  if (status === 'BLOCKED') return 'BLOCKED'
+  if (status === 'EMPTY' || status === 'BAD_FORMAT') return 'FORMAT'
+  if (status === 400 && (m.includes('api key') || m.includes('api_key'))) return 'KEY'
+  if (status === 400 && m.includes('location')) return 'REGION'
+  if (status === 401 || status === 403) return 'KEY'
+  if (status === 404) return 'MODEL'
+  if (status === 429) return 'QUOTA'
+  if (status === 500 || status === 503 || status === 504) return 'BUSY'
+  return 'UNKNOWN'
+}
+
+// ──────────────────────────────────────────────
+// উত্তর পার্স ও যাচাই
+// ──────────────────────────────────────────────
+function parsePrediction(data, decimals, lastClose, atr) {
   if (data?.promptFeedback?.blockReason) return { error: 'BLOCKED', message: data.promptFeedback.blockReason }
-
   const cand = data?.candidates?.[0]
-  const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('').trim()
-  if (!text) return { error: 'EMPTY', message: cand?.finishReason || 'empty response' }
+  const text = (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim()
+  if (!text) return { error: 'EMPTY', message: cand?.finishReason || 'empty' }
 
-  const line = text.split('\n').find(l => l.includes('|')) || text
+  const line = text.split('\n').find((l) => l.includes('|')) || text
   const parts = line.replace(/```/g, '').trim().split('|')
   if (parts.length < 9) return { error: 'BAD_FORMAT', message: 'fields=' + parts.length }
 
-  const [o1, h1, l1, c1, h2, l2, c2] = parts.slice(0, 7).map(s => parseFloat(s))
-  const confidence = parseInt(parts[7].replace(/[^0-9]/g, ''), 10)
+  const [o1, h1, l1, c1, h2, l2, c2] = parts.slice(0, 7).map((s) => parseFloat(s))
+  const conf = parseInt(parts[7].replace(/[^0-9]/g, ''), 10)
   const reason = parts.slice(8).join('|').trim()
-  const o2 = c1 // candle 2 ঠিক candle 1-এর close থেকে শুরু
-
+  const o2 = c1
   const ok1 = [o1, h1, l1, c1].every(Number.isFinite) && h1 >= Math.max(o1, c1) && l1 <= Math.min(o1, c1)
   const ok2 = [h2, l2, c2].every(Number.isFinite) && h2 >= Math.max(o2, c2) && l2 <= Math.min(o2, c2)
   if (!ok1 || !ok2) return { error: 'BAD_FORMAT', message: 'invalid OHLC' }
 
-  const round = (n) => Number(n.toFixed(decimals))
+  // open অবশ্যই শেষ ক্লোজের কাছে; দাম অবাস্তব দূরে গেলে বাতিল
+  const lim = atr > 0 ? atr * 6 : Infinity
+  if (Math.abs(o1 - lastClose) > lim * 0.5 || Math.abs(c1 - lastClose) > lim || Math.abs(c2 - lastClose) > lim * 1.5) {
+    return { error: 'BAD_FORMAT', message: 'unrealistic' }
+  }
+
+  const r = (n) => Number(n.toFixed(decimals))
   return {
     result: {
-      candle1: { open: round(o1), high: round(h1), low: round(l1), close: round(c1) },
-      candle2: { open: round(o2), high: round(h2), low: round(l2), close: round(c2) },
-      confidence: Number.isFinite(confidence) ? Math.min(100, Math.max(0, confidence)) : 50,
+      // candle 1-এর open জোর করে শেষ ক্লোজ
+      candle1: { open: r(lastClose), high: r(Math.max(h1, lastClose)), low: r(Math.min(l1, lastClose)), close: r(c1) },
+      candle2: { open: r(c1), high: r(h2), low: r(l2), close: r(c2) },
+      confidence: Number.isFinite(conf) ? Math.min(100, Math.max(0, conf)) : 50,
       reason: reason || '',
       ok: true,
     },
   }
 }
 
-// ─────────────────────────────────────────────
-// ৫) প্রম্পট
-// ─────────────────────────────────────────────
-const candleDump = (candles, last = 30) => {
-  const slice = candles.length > last ? candles.slice(-last) : candles
-  return slice
-    .map(c => `${parseFloat(c.open).toFixed(5)},${parseFloat(c.high).toFixed(5)},${parseFloat(c.low).toFixed(5)},${parseFloat(c.close).toFixed(5)}`)
-    .join(';')
+// ──────────────────────────────────────────────
+// প্রম্পট
+// ──────────────────────────────────────────────
+const fx = (v, d) => Number(v).toFixed(d)
+
+const SYSTEM = `You are a strict 1-minute candle predictor for forex and crypto. You see recent closed 1-minute candles and an indicator/volume-profile reading.
+Predict the NEXT TWO consecutive 1-minute candles. Candle 1 is the candle that opens right after the last closed candle (this is the entry candle that gets traded). Candle 2 follows it.
+Output exactly ONE line and nothing else, in this exact format:
+O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON
+O1 must equal the last known close. H1>=max(O1,C1), L1<=min(O1,C1). Candle 2 opens at C1, so H2>=max(C1,C2) and L2<=min(C1,C2).
+Use the same number of decimals as the input prices. Keep candle sizes realistic relative to the recent ranges.
+CONFIDENCE is an integer 0-100 for candle 1.
+Votes marked "weak" carry little weight. Volume-profile support = buyer-dominated zone below price, resistance = seller-dominated zone above price.
+REASON: at most 18 words, no punctuation except commas. If indicators conflict or the setup is risky, say why; if they agree, say why you are confident.
+No greetings, markdown, disclaimers or extra lines. Never refuse; always output definite candles.`
+
+function buildPrompt({ market, candles, engine, decimals, lastClose, lang }) {
+  const slice = candles.slice(-30)
+  const dump = slice.map((c) => `${fx(c.open, decimals)},${fx(c.high, decimals)},${fx(c.low, decimals)},${fx(c.close, decimals)}`).join(';')
+  const votes = Object.entries(engine?.breakdown || {}).map(([k, v]) => `${k}:${v}`).join(', ')
+  const f = engine?.frvp
+  const vp = f
+    ? `FRVP(${f.source}): POC=${fx(f.poc, decimals)} VAH=${fx(f.vah, decimals)} VAL=${fx(f.val, decimals)} buyers=${Math.round(f.buyPct * 100)}% support=${f.support ? fx(f.support.price, decimals) : 'none'} resistance=${f.resistance ? fx(f.resistance.price, decimals) : 'none'} vote=${f.vote.toFixed(2)}`
+    : 'FRVP: n/a'
+  const rlang = lang === 'en' ? 'English' : 'Bengali (বাংলা)'
+  return `Pair: ${market}
+Closed 1m candles oldest→newest (o,h,l,c; separated by ;):
+${dump}
+
+Last known close (O1): ${fx(lastClose, decimals)}
+Indicator votes: ${votes}
+Regime: ${engine?.regime || 'n/a'}, strength=${engine?.strength ?? 50}/100, agreement=${engine?.confidence ?? 0}%, engine signal=${engine?.direction || 'none'}
+${vp}
+
+Write REASON in ${rlang}.
+Respond with exactly one line: O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON`
 }
 
-const voteDump = (breakdown) => Object.entries(breakdown).map(([k, v]) => `${k}:${v}`).join(', ')
-
-const SYSTEM_INSTRUCTION = `You are a strict 1-minute forex candle predictor analyzing 11 technical indicators (ADX+DI, Supertrend, Ichimoku, Fractal2, EMA8/21, EMA21/50, RSI, Bollinger, MACD, Stochastic, Pattern).
-You predict the NEXT TWO consecutive 1-minute candles (candle 1 = next minute, candle 2 = the minute after that).
-You ONLY ever output exactly one line in this exact format, nothing else:
-O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON
-O1, H1, L1, C1 are candle 1's open/high/low/close. O1 must equal the last known close price given to you. H1 must be >= max(O1, C1). L1 must be <= min(O1, C1).
-H2, L2, C2 are candle 2's high/low/close (candle 2's open is fixed to equal C1, so do not output it). H2 must be >= max(C1, C2). L2 must be <= min(C1, C2).
-All six prices use the same number of decimal places as the input prices.
-CONFIDENCE is an integer 0-100, your confidence in candle 1 (the immediate next candle, which is what gets traded).
-Indicator votes marked "দুর্বল" are weak and should carry little weight; BULL/BEAR votes are strong.
-REASON must be written in Bengali (বাংলা), up to about 20 words: if the indicators conflict or the setup looks risky/uncertain, explain in Bengali WHY it is risky or confusing; if the indicators agree well, explain in Bengali WHY you are confident. No punctuation beyond commas in REASON.
-Never add greetings, disclaimers, markdown, or extra lines beyond the one required.
-Never refuse to answer — always output definite predicted candles based on the data given.`
-
-// ─────────────────────────────────────────────
-// ৬) মূল ফাংশন
-// ─────────────────────────────────────────────
-export async function predictNextCandles(key, market, candles, engineResult, budgetMs = TOTAL_BUDGET_MS) {
-  const deadline = Date.now() + budgetMs
-  const lastClose = parseFloat(candles[candles.length - 1].close)
-  const decimals = (candles[candles.length - 1].close.toString().split('.')[1] || '').length || 5
-
-  // ব্যর্থ হলে ইন্ডিকেটর-ভিত্তিক অনুমান (ok:false — App এটা চার্টে দেখায় না)
-  const fallback = (reasonText, errors = []) => {
-    const recentRanges = candles.slice(-10).map(c => parseFloat(c.high) - parseFloat(c.low))
-    const avgRange = recentRanges.reduce((a, b) => a + b, 0) / (recentRanges.length || 1)
-    const bullish = (engineResult?.strength ?? 50) >= 50
-    const move = avgRange * 0.4
-
-    const c1open = lastClose
-    const c1close = bullish ? c1open + move : c1open - move
-    const c1high = Math.max(c1open, c1close) + avgRange * 0.15
-    const c1low = Math.min(c1open, c1close) - avgRange * 0.15
-
-    const c2open = c1close
-    const c2close = bullish ? c2open + move * 0.7 : c2open - move * 0.7
-    const c2high = Math.max(c2open, c2close) + avgRange * 0.15
-    const c2low = Math.min(c2open, c2close) - avgRange * 0.15
-
-    const round = (n) => Number(n.toFixed(decimals))
-    return {
-      candle1: { open: round(c1open), high: round(c1high), low: round(c1low), close: round(c1close) },
-      candle2: { open: round(c2open), high: round(c2high), low: round(c2low), close: round(c2close) },
-      confidence: 0,
-      reason: reasonText,
-      ok: false,
-      model: null,
-      errors,
+// ──────────────────────────────────────────────
+// একটি (key, model) কল
+// ──────────────────────────────────────────────
+async function runOne({ kid, key, model, kIdx }, ctx, signal, ms) {
+  const url = `${API_BASE}/models/${model}:generateContent?key=${encodeURIComponent(key)}`
+  const attempt = async (think) => {
+    const body = JSON.parse(JSON.stringify(ctx.baseBody))
+    if (think) {
+      if (/^gemini-(\d|flash|pro)/.test(model) && !/^gemini-2/.test(model)) body.generationConfig.thinkingConfig = { thinkingLevel: 'low' }
+      else if (/^gemini-2\.5-flash/.test(model)) body.generationConfig.thinkingConfig = { thinkingBudget: 0 }
+    }
+    try {
+      const { res, data } = await timedFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, ms, signal)
+      if (res.ok && !data.error) return { ok: true, data }
+      return { ok: false, status: res.status, message: data?.error?.message || `HTTP ${res.status}` }
+    } catch (e) {
+      if (signal?.aborted && !e.timedOut) return { ok: false, status: 'ABORT', message: 'cancelled' }
+      return { ok: false, status: e?.timedOut ? 'TIMEOUT' : 'NETWORK', message: e?.message || '' }
     }
   }
 
-  if (!key) {
-    return fallback('⚠️ কারণ: Gemini API Key দেওয়া নেই। সমাধান: aistudio.google.com/apikey থেকে key নিয়ে বসান। এখন শুধু ইন্ডিকেটর দিয়ে অনুমান।')
+  let r = await attempt(!noThink.has(model))
+  if (!r.ok && r.status === 400 && /think/i.test(r.message)) {
+    noThink.add(model)
+    r = await attempt(false)
+  }
+  if (r.status === 'ABORT') return { ok: false, status: 'ABORT', kIdx, model }
+
+  if (r.ok) {
+    const p = parsePrediction(r.data, ctx.decimals, ctx.lastClose, ctx.atr)
+    if (p.result) return { ok: true, result: p.result, model, kIdx }
+    if (p.error === 'BLOCKED' || p.error === 'EMPTY') setCool(`KM|${kid}|${model}`, CD.TEMP)
+    return { ok: false, status: p.error, message: p.message, model, kIdx }
   }
 
-  const prompt = `Pair: ${market}
-Recent 1m candles (oldest→newest, o,h,l,c per candle, ; separated):
-${candleDump(candles)}
+  // কুলডাউন নীতি
+  const msg = String(r.message || '').toLowerCase()
+  const cls = classify(r.status, r.message)
+  if (cls === 'KEY' || cls === 'REGION') setCool(`K|${kid}`, CD.DEAD_KEY)
+  else if (cls === 'MODEL') setCool(`M|${model}`, CD.GONE)
+  else if (cls === 'QUOTA') setCool(`KM|${kid}|${model}`, /per.?day|limit: 0|daily/.test(msg) ? CD.DAY : CD.QUOTA)
+  else if (cls === 'SLOW') setCool(`KM|${kid}|${model}`, CD.SLOW)
+  else if (cls === 'BUSY') setCool(`M|${model}`, CD.TEMP)
+  return { ok: false, status: r.status, message: r.message, model, kIdx }
+}
 
-Last known close (this is O1, the open of candle 1): ${lastClose.toFixed(decimals)}
-All 11 indicator votes: ${voteDump(engineResult?.breakdown || {})}
-Technical engine reading: strength=${engineResult?.strength ?? 50}/100, agreement=${engineResult?.confidence ?? 0}%
+// প্রথম বৈধ উত্তর জেতে; HEDGE_MS-এ না ফিরলে পরের জোড়া সমান্তরালে
+function raceAttempts(pairs, ctx, deadline) {
+  return new Promise((resolve) => {
+    let idx = 0
+    let inflight = 0
+    let done = false
+    let hedge = null
+    const ctrls = []
+    const errors = []
 
-Respond with exactly one line: O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON`
+    const finish = (val) => {
+      if (done) return
+      done = true
+      clearTimeout(hedge)
+      clearTimeout(killer)
+      ctrls.forEach((c) => c.abort())
+      resolve({ win: val, errors })
+    }
+    const killer = setTimeout(() => finish(null), Math.max(100, deadline - Date.now()))
+
+    const launch = () => {
+      // এর মধ্যে মৃত/কোটা-শেষ হওয়া key বা মডেল বাদ
+      while (idx < pairs.length && !pairs[idx].force && (isCool(`K|${pairs[idx].kid}`) || isCool(`M|${pairs[idx].model}`) || isCool(`KM|${pairs[idx].kid}|${pairs[idx].model}`))) idx++
+      if (done || idx >= pairs.length) return false
+      const left = deadline - Date.now()
+      if (left < 500) return false
+      const pair = pairs[idx++]
+      const ctrl = new AbortController()
+      ctrls.push(ctrl)
+      inflight++
+      clearTimeout(hedge)
+      hedge = setTimeout(() => { if (!done) launch() }, HEDGE_MS)
+      runOne(pair, ctx, ctrl.signal, Math.min(PER_CALL_MS, left)).then((r) => {
+        inflight--
+        if (done) return
+        if (r.ok) return finish(r)
+        if (r.status !== 'ABORT') errors.push({ model: r.model, key: r.kIdx + 1, status: r.status, message: r.message })
+        if (!launch() && inflight === 0) finish(null)
+      })
+      return true
+    }
+    if (!launch()) finish(null)
+  })
+}
+
+// ──────────────────────────────────────────────
+// ইঞ্জিন-ভিত্তিক ফলব্যাক ghost candle (ok:false)
+// ──────────────────────────────────────────────
+function engineGhost(candles, engine, decimals, reasonText, errCode, errors = []) {
+  const lastClose = parseFloat(candles[candles.length - 1].close)
+  const rs = candles.slice(-10).map((c) => parseFloat(c.high) - parseFloat(c.low))
+  const avg = rs.reduce((a, b) => a + b, 0) / (rs.length || 1)
+  const bullish = engine?.direction ? engine.direction === 'CALL' : (engine?.strength ?? 50) >= 50
+  const move = avg * 0.4
+  const r = (n) => Number(n.toFixed(decimals))
+  const c1o = lastClose
+  const c1c = bullish ? c1o + move : c1o - move
+  const c2c = bullish ? c1c + move * 0.7 : c1c - move * 0.7
+  return {
+    candle1: { open: r(c1o), high: r(Math.max(c1o, c1c) + avg * 0.15), low: r(Math.min(c1o, c1c) - avg * 0.15), close: r(c1c) },
+    candle2: { open: r(c1c), high: r(Math.max(c1c, c2c) + avg * 0.15), low: r(Math.min(c1c, c2c) - avg * 0.15), close: r(c2c) },
+    confidence: 0, reason: reasonText, ok: false, model: null, errCode, errors, agrees: null,
+  }
+}
+
+// ──────────────────────────────────────────────
+// মূল ফাংশন
+// keys: ১–৪টি key (অ্যারে বা একটি স্ট্রিং)
+// opts: { lang:'bn'|'en', budgetMs }
+// ──────────────────────────────────────────────
+export async function predictNextCandles(keys, market, candles, engine, opts = {}) {
+  const t0 = Date.now()
+  const lang = opts.lang === 'en' ? 'en' : 'bn'
+  const deadline = t0 + (opts.budgetMs || DEFAULT_BUDGET_MS)
+  const last = candles[candles.length - 1]
+  const lastClose = parseFloat(last.close)
+  const decimals = Math.min(8, (String(last.close).split('.')[1] || '').length || 5)
+
+  const ks = cleanKeys(keys)
+  if (!ks.length) {
+    return { ...engineGhost(candles, engine, decimals, EXPLAIN.NO_KEY[lang], 'NO_KEY'), ms: 0 }
+  }
+  warmUp(ks)
 
   const baseBody = {
-    systemInstruction: { role: 'system', parts: [{ text: SYSTEM_INSTRUCTION }] },
-    contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig: { temperature: 0.15, maxOutputTokens: 2048, candidateCount: 1 },
+    systemInstruction: { role: 'system', parts: [{ text: SYSTEM }] },
+    contents: [{ role: 'user', parts: [{ text: buildPrompt({ market, candles, engine, decimals, lastClose, lang }) }] }],
+    generationConfig: { temperature: 0.15, maxOutputTokens: 1024, candidateCount: 1 },
   }
+  const ctx = { baseBody, decimals, lastClose, atr: engine?.atr || 0 }
 
-  let chain
-  try {
-    chain = await getModelChain(key)
-  } catch {
-    chain = PREFERRED_MODELS.slice()
-  }
+  // মডেল চেইন (শেষবার কাজ করা মডেল আগে)
+  let chain = currentChain().filter((m) => !isCool(`M|${m}`))
+  if (lastWorking && chain.includes(lastWorking)) chain = [lastWorking, ...chain.filter((m) => m !== lastWorking)]
+  if (!chain.length) chain = currentChain().slice(0, 2)
+  chain = chain.slice(0, 3)
 
-  // সবচেয়ে ভরসাযোগ্য (শেষবার কাজ করা) মডেল আগে
-  if (lastWorking && chain.includes(lastWorking)) {
-    chain = [lastWorking, ...chain.filter(m => m !== lastWorking)]
-  }
-
-  const now = Date.now()
-  let ready = chain.filter(m => (cooldown.get(m) || 0) <= now)
-  if (ready.length === 0) ready = chain.slice(0, 2) // সবাই বিশ্রামে → শুধু ২টি চেষ্টা
-  ready = ready.slice(0, MAX_MODELS_TRIED)
-
-  const errors = []
-  let fatal = null
-
-  for (const model of ready) {
-    const remaining = deadline - Date.now()
-    if (remaining < MIN_REMAINING_MS) {
-      errors.push({ model, status: 'TIMEOUT', message: 'total budget exhausted' })
-      break
+  // key ঘুরিয়ে ব্যবহার (rr) → লোড ভাগ হয়
+  const start = rr++ % ks.length
+  const order = ks.map((_, i) => (i + start) % ks.length)
+  const pairs = []
+  for (const model of chain) {
+    for (const i of order) {
+      const key = ks[i]
+      const kid = kidOf(key)
+      if (isCool(`K|${kid}`) || isCool(`KM|${kid}|${model}`)) continue
+      pairs.push({ kid, key, model, kIdx: i })
     }
-
-    const r = await callModel(model, key, baseBody, Math.min(remaining, PER_MODEL_MS))
-
-    if (r.ok) {
-      const p = parsePrediction(r.data, decimals)
-      if (p.result) {
-        lastWorking = model
-        return { ...p.result, model, errors }
-      }
-      errors.push({ model, status: p.error, message: p.message })
-      continue // ফরম্যাট ভুল → পরের মডেল
-    }
-
-    errors.push({ model, status: r.status, message: r.message })
-    const info = explainError(r.status, r.message)
-
-    if (info.fatal) { fatal = { model, ...r }; break } // key ভুল হলে কোনো মডেলেই হবে না
-
-    if (r.status === 404) cooldown.set(model, Date.now() + COOLDOWN_GONE)
-    else if (r.status === 'TIMEOUT') cooldown.set(model, Date.now() + COOLDOWN_SLOW)
-    else if (r.status === 429 || r.status === 500 || r.status === 503 || r.status === 504) {
-      cooldown.set(model, Date.now() + COOLDOWN_TEMP)
-    }
-    // কোনো একই-মডেল রিট্রাই নেই: সোজা পরের মডেলে
+  }
+  const use = pairs.slice(0, MAX_PAIRS)
+  if (!use.length) {
+    // সবাই বিশ্রামে → এক জোড়া জোর করে চেষ্টা
+    const model = chain[0]
+    const i = order[0]
+    use.push({ kid: kidOf(ks[i]), key: ks[i], model, kIdx: i, force: true })
   }
 
-  console.warn('[Gemini] সব মডেল ব্যর্থ বা সময় শেষ:', errors)
+  const { win, errors } = await raceAttempts(use, ctx, deadline)
+  const ms = Date.now() - t0
 
-  const main =
-    fatal ||
-    errors.find(e => e.status !== 503 && e.status !== 'NETWORK' && e.status !== 'TIMEOUT') ||
-    errors[errors.length - 1]
-  const info = main ? explainError(main.status, main.message) : explainError('UNKNOWN', '')
-  const tried = [...new Set(errors.map(e => e.model))].join(', ')
-  return fallback(
-    `⚠️ কারণ: ${info.cause}। সমাধান: ${info.fix}। (চেষ্টা করা মডেল: ${tried || 'কোনোটি নয়'}) এখন ইন্ডিকেটর দিয়ে অনুমান।`,
-    errors
-  )
-        }
+  if (win) {
+    lastWorking = win.model
+    const c1Up = win.result.candle1.close >= win.result.candle1.open
+    const agrees = engine?.direction ? (engine.direction === 'CALL') === c1Up : null
+    return { ...win.result, model: win.model, keyIndex: win.kIdx + 1, errors, ms, agrees, errCode: null }
+  }
+
+  // ব্যর্থ: কারণ বাছাই (গুরুত্ব অনুযায়ী)
+  const codes = errors.map((e) => classify(e.status, e.message))
+  const pick = ['KEY', 'REGION', 'QUOTA', 'MODEL', 'BLOCKED', 'FORMAT', 'BUSY', 'SLOW', 'NET'].find((c) => codes.includes(c)) || (errors.length ? 'UNKNOWN' : 'SLOW')
+  const allKeysBad = ks.every((k) => isCool(`K|${kidOf(k)}`))
+  const code = allKeysBad ? 'KEY' : pick
+  const tail = lang === 'en' ? 'Showing engine-based estimate.' : 'এখন ইঞ্জিন-ভিত্তিক অনুমান দেখানো হচ্ছে।'
+  const out = engineGhost(candles, engine, decimals, `${EXPLAIN[code][lang]}. ${tail}`, code, errors)
+  return { ...out, ms }
+}
