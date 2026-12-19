@@ -1,30 +1,62 @@
 services:
 
-  # ── BACKEND ─────────────────────────────────────────────────
+  # ── BACKEND (Telegram bot + API + admin) ────────────────────────
   - type: web
     name: master-ai-backend
-    env: node
+    runtime: node
+    plan: free
     buildCommand: npm install
     startCommand: node server.js
+    healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production
-      - key: PORT
-        value: 5000
+      # ── আবশ্যক ──
       - key: BOT_TOKEN
-        sync: true
-      - key: ADMIN_TELEGRAM_ID
-        sync: true
+        sync: false
+      - key: ADMIN_TELEGRAM_ID        # একাধিক হলে কমা দিয়ে: 123,456
+        sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_B64
-        sync: true
-      - key: WEBHOOK_SECRET
-        sync: true
-      - key: RENDER_EXTERNAL_URL
-        sync: true
+        sync: false
+      - key: FRONTEND_URL             # ইউজার অ্যাপের URL (যেমন https://xxx.onrender.com)
+        sync: false
+      # ── পেমেন্ট (যেটার নম্বর/ঠিকানা দেবেন সেটাই চালু হবে) ──
+      - key: BKASH_NUMBER
+        sync: false
+      - key: NAGAD_NUMBER
+        sync: false
+      - key: USDT_BEP20_ADDRESS
+        sync: false
+      - key: PRICE_BDT
+        value: 1500
+      - key: PROMO_PRICE_BDT
+        value: 1000
+      - key: PROMO_CODE
+        sync: false
+      - key: PRICE_USDT
+        sync: false
+      - key: PROMO_PRICE_USDT
+        sync: false
+      - key: SUB_DAYS
+        value: 30
+      # ── ঐচ্ছিক ──
+      - key: FREE_DAILY_SIGNALS
+        value: 3
+      - key: CHANNEL_LINK
+        sync: false
+      - key: GROUP_LINK
+        sync: false
+      - key: CHAT_LINK
+        sync: false
+      - key: WEBHOOK_SECRET           # ১৬+ অক্ষর (A-Z a-z 0-9 _ -); না দিলে অটো তৈরি হয়
+        sync: false
 
-  # ── FRONTEND ────────────────────────────────────────────────
+  # ── FRONTEND (ইউজার অ্যাপ + /admin.html) ────────────────────────
   - type: web
     name: master-ai-frontend
-    env: static
-    buildCommand: npm install && npm run build
+    runtime: static
+    buildCommand: npm install --include=dev && npm run build
     staticPublishPath: ./dist
+    envVars:
+      - key: VITE_BACKEND_URL         # ব্যাকএন্ডের URL (যেমন https://master-ai-backend.onrender.com)
+        sync: false
