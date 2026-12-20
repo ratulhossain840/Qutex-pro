@@ -14,6 +14,8 @@ services:
       # ── আবশ্যক ──
       - key: BOT_TOKEN
         sync: false
+      - key: ADMIN_BOT_TOKEN          # ঐচ্ছিক: আলাদা অ্যাডমিন বটের টোকেন
+        sync: false
       - key: ADMIN_TELEGRAM_ID        # একাধিক হলে কমা দিয়ে: 123,456
         sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_B64
