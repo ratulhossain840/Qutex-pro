@@ -102,9 +102,28 @@ export async function call(path, body, { method = 'POST', timeout = 20000, retry
     r = await once(method, path, body, Math.max(timeout, 30000))
   }
   if (r.status === 0) return { ok: false, error: r.aborted ? 'timeout' : 'network', status: 0 }
-  const d = r.data && typeof r.data === 'object' ? r.data : {}
-  if (r.status >= 200 && r.status < 300 && d.ok !== false) return { ...d, ok: true, status: r.status }
-  return { ...d, ok: false, status: r.status, error: d.error || (r.status === 401 ? 'unauthorized' : r.status === 429 ? 'rate_limited' : 'server_error') }
+const d = r.data && typeof r.data === 'object' ? r.data : {}
+
+if (r.status >= 200 && r.status < 300 && d.ok !== false) {
+  return {
+    ...d,
+    ok: true,
+    httpStatus: r.status
+  }
+}
+
+return {
+  ...d,
+  ok: false,
+  httpStatus: r.status,
+  error: d.error || (
+    r.status === 401
+      ? 'unauthorized'
+      : r.status === 429
+        ? 'rate_limited'
+        : 'server_error'
+  )
+}
 }
 
 // ঘুমন্ত সার্ভার জাগানো (অ্যাপ খোলার সাথে সাথে ছেড়ে দিন)
