@@ -28,7 +28,6 @@ const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
-const APP_BUILD = 'b5-2026-12-20'
 const DAILY_TARGET_PCT = 10
 const LATE_AFTER_SEC = 20 // এন্ট্রি ক্যান্ডেল শুরুর এত সেকেন্ড পরে সিগনাল পেলে "দেরি"
 
@@ -577,15 +576,6 @@ export default function App() {
 
             <Btn onClick={saveKeys} style={{ padding: 12, borderRadius: 8, background: C.gold, color: '#000', fontWeight: 800, fontSize: 13 }}>{savedMsg ? L('set.saved') : L('common.save')}</Btn>
             <div style={{ fontSize: 10.5, color: C.muted }}>{L('set.privacy')}</div>
-
-            <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4, fontSize: 10.5, color: C.muted, lineHeight: 1.7 }}>
-              <div style={{ color: C.gold, fontWeight: 800 }}>🔧 Debug</div>
-              <div>build: {APP_BUILD}</div>
-              <div>TG ID: {String(window.Telegram?.WebApp?.initDataUnsafe?.user?.id || '—')}</div>
-              <div>server status: <b style={{ color: isPremium ? C.green : C.red }}>{me?.status || '—'}</b> · days left: {me?.daysLeft ?? '—'} · pending: {String(!!me?.pendingPayment)}</div>
-              <div>saved Gemini keys (this device): {loadGeminiKeys().length}</div>
-              <Btn onClick={async () => { const ok = await loadMe(); haptic(ok ? 'success' : 'error') }} style={{ marginTop: 4, padding: '8px 12px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.refresh')} status</Btn>
-            </div>
 
             <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4 }}>
               <div style={{ fontSize: 11, color: C.gold, fontWeight: 800, marginBottom: 6 }}>{L('bt.title')}</div>
