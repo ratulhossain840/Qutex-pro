@@ -1,872 +1,586 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
-import { db } from './firebase'
-import { doc, onSnapshot } from 'firebase/firestore'
+// FILE: App.jsx
+// PATH: src/App.jsx
+//
+// ইউজার মিনি অ্যাপ (বাংলা/ইংরেজি)।
+// মূল পরিবর্তন:
+//  • Firebase ক্লায়েন্ট নেই — সব ব্যাকএন্ড API দিয়ে (initData যাচাই); নকল ইউজার-আইডি আর নেই।
+//  • ফ্রি কোটা সার্ভারে গোনা হয় (ডিভাইসে ক্লিয়ার করে ঠকানো যায় না)।
+//  • ইউজার নিজের ১–৪টি Gemini key ও Twelve Data key সেটিংসে দেয় (শুধু এই ডিভাইসে থাকে)।
+//  • সিগনাল ইঞ্জিন তাৎক্ষণিক; Gemini ghost candle ব্যাকগ্রাউন্ডে (সর্বোচ্চ ~৩.২ সেকেন্ড), সিগনাল আটকায় না।
+//  • এন্ট্রি = সর্বশেষ বন্ধ ক্যান্ডেলের পরের ক্যান্ডেল; দেরি হলে "এন্ট্রি নয়" দেখায়।
+//  • ব্যালেন্স ৳10,000 থেকে কম্পাউন্ডিং ও রিকভারি ধাপ (Rules পেজের সাথে একই হিসাব)।
+//  • FRVP ওভারলে চার্টে; Settings-এ নিজের ডেটায় ব্যাকটেস্ট।
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import PaymentPage from './PaymentPage'
-import RulesPage from './RulesPage'
-import { forexMarkets, runSignalEngine, MIN_CANDLES } from './signalEngine'
-import { predictNextCandles } from './geminiEngine'
+import RulesPage, { START_BALANCE, PAYOUT, STOP_PCT, APP_MAX_STEPS, baseTrade, recoveryTrade } from './RulesPage'
 import GhostCandleChart from './GhostCandleChart'
+import { allMarkets, runSignalEngine, closedCandles, backtestEngine, candleTime, MIN_CANDLES } from './signalEngine'
+import { predictNextCandles, testGeminiKey, warmUp, cleanKeys } from './geminiEngine'
+import {
+  tgReady, tgUserLang, inTelegram, haptic, openLink, store, KEYS,
+  loadGeminiKeys, saveGeminiKeys, loadTwelveKey, saveTwelveKey,
+  getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
+} from './api'
+import { t, tErr, fmt, LANGS } from './i18n'
 
-// ── Telegram WebApp ───────────────────────────────────────────
-const tg = window.Telegram?.WebApp
-if (tg) { tg.ready(); tg.expand() }
-
-const getTgUser = () => {
-  if (tg?.initDataUnsafe?.user) return tg.initDataUnsafe.user
-  return { id: 12345, first_name: 'Test', last_name: '', username: 'testuser' }
-}
-
-// ── Colors ─────────────────────────────────────────────────────
 const C = {
-  bg: '#0b0e11', card: '#141820', panel: '#1a1f2e',
-  border: '#2b3139', text: '#e0e0e0', muted: '#555',
-  green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
+  bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
+  text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
+}
+const DAILY_TARGET_PCT = 10
+const LATE_AFTER_SEC = 20 // এন্ট্রি ক্যান্ডেল শুরুর এত সেকেন্ড পরে সিগনাল পেলে "দেরি"
+
+// ── দিনের তারিখ (ঢাকা সময়) ──
+const dhakaDate = () => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10)
+
+// ── ব্যালেন্স/স্কোর (রুলস-এর সাথে একই হিসাব) ──
+const freshBank = (balance = START_BALANCE) => ({
+  date: dhakaDate(), dayStart: balance, balance, win: 0, loss: 0, level: 1, lockUntil: 0,
+})
+const loadBank = () => {
+  const b = store.get(KEYS.balance, null)
+  if (!b || !Number.isFinite(b.balance)) return freshBank()
+  if (b.date !== dhakaDate()) return { ...freshBank(b.balance), level: b.level || 1, lockUntil: b.lockUntil || 0 }
+  return b
 }
 
-const socialBtnStyle = {
-  flex: 1, padding: '9px 4px', borderRadius: 8,
-  background: '#1a2744', color: '#60a5fa',
-  fontWeight: 700, fontSize: 10.5, border: '1px solid #60a5fa33',
-  cursor: 'pointer',
-}
-
-// ── Twelve Data config ───────────────────────────────────────
-const TD_BASE = 'https://api.twelvedata.com'
-const CANDLE_COUNT = 150
-const DAILY_LIMIT_FALLBACK = 800
-const TRADE_SECONDS = 60
-
-// ── Gemini: সর্বোচ্চ কতক্ষণ অপেক্ষা করবো ──────────────────────
-// এর বেশি লাগলে Gemini বাদ, ইঞ্জিনের সিগনালই চূড়ান্ত।
-const GEMINI_TIMEOUT_MS = 8000
-
-// ── Free tier config ──────────────────────────────────────────
-const FREE_DAILY_SIGNAL_LIMIT = 3
-
-// ── Social links ───────────────────────────────────────────────
-const CHANNEL_LINK = 'https://t.me/ratulhossain4241'
-const GROUP_LINK   = 'https://t.me/ratulhossain424'
-const CHAT_LINK    = 'https://t.me/ratulhossain56'
-
-// ── Helpers ───────────────────────────────────────────────────
-const localDateStr = () => {
-  const d = new Date()
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-
-const getStoredUsage = () => {
-  try {
-    const raw = JSON.parse(localStorage.getItem('td_usage'))
-    if (raw && raw.date === localDateStr()) return raw
-  } catch (_) {}
-  const fresh = { date: localDateStr(), count: 0 }
-  localStorage.setItem('td_usage', JSON.stringify(fresh))
-  return fresh
-}
-
-const bumpStoredUsage = () => {
-  const u = getStoredUsage()
-  u.count += 1
-  localStorage.setItem('td_usage', JSON.stringify(u))
-  return u.count
-}
-
-const getFreeUsage = () => {
-  try {
-    const raw = JSON.parse(localStorage.getItem('free_signal_usage'))
-    const validShape = raw && raw.date === localDateStr() && Number.isFinite(raw.count) && raw.count >= 0
-    if (validShape) return raw
-  } catch (_) {}
-  const fresh = { date: localDateStr(), count: 0 }
-  localStorage.setItem('free_signal_usage', JSON.stringify(fresh))
-  return fresh
-}
-
-const bumpFreeUsage = () => {
-  const u = getFreeUsage()
-  u.count += 1
-  localStorage.setItem('free_signal_usage', JSON.stringify(u))
-  return u
-}
-
-// ── স্কোর: প্রতিদিন অটো রিসেট (আগে profit কখনো রিসেট হতো না) ──
-const emptyScore = () => ({ win: 0, loss: 0, profit: 0, date: localDateStr() })
-const loadScore = () => {
-  try {
-    const raw = JSON.parse(localStorage.getItem('trade_score'))
-    if (raw && raw.date === localDateStr()) return raw
-  } catch (_) {}
-  return emptyScore()
-}
-
-if (typeof window !== 'undefined') {
-  window.__resetFreeSignals = () => {
-    localStorage.removeItem('free_signal_usage')
-    console.log('✅ ফ্রি সিগনাল কোটা রিসেট হয়েছে — পেজ রিলোড করুন')
-  }
-}
-
-// Gemini-কে সময়সীমা দিয়ে দৌড় করাই
-const withTimeout = (promise, ms) =>
-  Promise.race([
-    promise,
-    new Promise(resolve => setTimeout(() => resolve({ timedOut: true }), ms)),
-  ])
+const Btn = ({ children, style, ...p }) => (
+  <button {...p} style={{ border: 'none', cursor: p.disabled ? 'not-allowed' : 'pointer', ...style }}>{children}</button>
+)
 
 export default function App() {
-  const tgUser = getTgUser()
+  const [lang, setLangState] = useState(() => store.get(KEYS.lang, null) || (tgUserLang().startsWith('bn') ? 'bn' : tgUserLang() ? 'en' : 'bn'))
+  const [boot, setBoot] = useState('loading') // loading | ok | error
+  const [bootErr, setBootErr] = useState('')
+  const [slow, setSlow] = useState(false)
+  const [config, setConfig] = useState(null)
+  const [me, setMe] = useState(null)
 
-  // ── Auth / Subscription ────────────────────────────────────────
-  const [authStatus, setAuthStatus] = useState('loading')
-  const [showPaymentModal, setShowPaymentModal] = useState(false)
-  const [showRules, setShowRules] = useState(false)
-  const [freeUsage, setFreeUsage] = useState(getFreeUsage())
+  const [tdKey, setTdKey] = useState(loadTwelveKey)
+  const [gKeys, setGKeys] = useState(loadGeminiKeys)
+  const [draftG, setDraftG] = useState(() => { const k = loadGeminiKeys(); return [k[0] || '', k[1] || '', k[2] || '', k[3] || ''] })
+  const [draftTd, setDraftTd] = useState('')
+  const [gTest, setGTest] = useState({}) // index → {ok,status}
+  const [tdTest, setTdTest] = useState(null)
+  const [savedMsg, setSavedMsg] = useState(false)
 
-  // ── Twelve Data API key state ───────────────────────────────
-  const [apiKey, setApiKey] = useState(localStorage.getItem('td_api_key') || '')
-  const [keyInput, setKeyInput] = useState('')
-  const [keyValid, setKeyValid] = useState(null)
-  const [keyChecking, setKeyChecking] = useState(false)
-  const [keySavedDate, setKeySavedDate] = useState(localStorage.getItem('td_key_saved_date') || null)
-  const [usage, setUsage] = useState(getStoredUsage())
-  const [planLimit, setPlanLimit] = useState(DAILY_LIMIT_FALLBACK)
-
-  // ── Gemini API key state ────────────────────────────────────
-  const [geminiKey, setGeminiKey] = useState(localStorage.getItem('gemini_api_key') || '')
-  const [geminiKeyInput, setGeminiKeyInput] = useState('')
-
-  // ── AI ghost-candle prediction ──────────────────────────────
-  const [chartCandles, setChartCandles] = useState([])
-  const [predictedCandles, setPredictedCandles] = useState(null)
-  const [predictedReason, setPredictedReason] = useState('')
-  const [predicting, setPredicting] = useState(false)
-
-  // ── Trading ───────────────────────────────────────────────────
-  const [selected, setSelected] = useState(forexMarkets[0])
-  const [liveTime, setLiveTime] = useState('--:--:--')
-  const [connStatus, setConnStatus] = useState(apiKey ? 'READY' : 'API KEY লাগবে')
-  const [sigData, setSigData] = useState({ direction: null, strength: 50, breakdown: {}, confidence: 0 })
-  const [lastPred, setLastPred] = useState(null)
-  const [mLevel, setMLevel] = useState(1)
+  const [market, setMarket] = useState(() => allMarkets.find((m) => m.td === store.get('qx_market', '')) || allMarkets[0])
+  const [candles, setCandles] = useState([])
+  const [sig, setSig] = useState(null)
+  const [ghost, setGhost] = useState(null)
+  const [ghostBusy, setGhostBusy] = useState(false)
+  const [status, setStatus] = useState({ k: 'st.ready', extra: '' })
   const [scanning, setScanning] = useState(false)
-  const [score, setScore] = useState(loadScore)
-  const [unlockTime, setUnlockTime] = useState(localStorage.getItem('unlock_time') || null)
-  const [isLocked, setIsLocked] = useState(false)
+  const [tookMs, setTookMs] = useState(0)
+  const [late, setLate] = useState(false)
+
+  const [bank, setBank] = useState(loadBank)
+  const [trade, setTrade] = useState(() => store.get('qx_trade', null))
+  const [now, setNow] = useState(Date.now())
   const [showSettings, setShowSettings] = useState(false)
-  const [entryAt, setEntryAt] = useState(null) // কখন নতুন ক্যান্ডেল শুরু (এন্ট্রির সময়)
-  const [entryLeft, setEntryLeft] = useState(0)
-  const resultTimerRef = useRef(null)
-  const mLevelRef = useRef(1)
-  useEffect(() => { mLevelRef.current = mLevel }, [mLevel])
+  const [showPay, setShowPay] = useState(false)
+  const [showRules, setShowRules] = useState(false)
+  const [bt, setBt] = useState(null)
+  const [needManual, setNeedManual] = useState(false)
 
-  const dailyTarget = (() => {
-    if (!localStorage.getItem('start_date')) localStorage.setItem('start_date', new Date().toISOString())
-    const days = Math.floor((Date.now() - new Date(localStorage.getItem('start_date'))) / 86400000)
-    return days < 3 ? 6 : days < 6 ? 12 : 20
-  })()
-  const dailyTargetRef = useRef(dailyTarget)
-  useEffect(() => { dailyTargetRef.current = dailyTarget }, [dailyTarget])
+  const busyRef = useRef(false)
+  const checkingRef = useRef(false)
+  const bankRef = useRef(bank)
+  useEffect(() => { bankRef.current = bank; store.set(KEYS.balance, bank) }, [bank])
+  useEffect(() => { store.set('qx_trade', trade) }, [trade])
 
-  const isPremium = authStatus === 'approved'
+  const isPremium = me?.status === 'approved'
+  const L = (k, v) => t(lang, k, v)
 
-  // ── Firestore auth listener ───────────────────────────────────
+  // ── ভাষা ──
+  const setLang = (l) => {
+    setLangState(l)
+    store.set(KEYS.lang, l)
+    if (inTelegram()) setLangRemote(l)
+  }
+
+  // ── বুট: Telegram + কনফিগ + me ──
+  const loadMe = useCallback(async (l = lang) => {
+    const r = await getMe(l)
+    if (r.ok) { setMe(r); return true }
+    setBootErr(r.error || 'network')
+    return false
+  }, [lang])
+
   useEffect(() => {
-    const uid = String(tgUser.id)
-    if (!uid || uid === '0') { setAuthStatus('new'); return }
+    tgReady()
+    const slowT = setTimeout(() => setSlow(true), 4000)
+    ;(async () => {
+      if (!inTelegram()) { setBootErr('unauthorized'); setBoot('error'); return }
+      const [cfg, okMe] = await Promise.all([getConfig(), loadMe()])
+      if (cfg.ok) setConfig(cfg)
+      setBoot(okMe ? 'ok' : 'error')
+    })()
+    warmUp(loadGeminiKeys())
+    return () => clearTimeout(slowT)
+  }, []) // eslint-disable-line
 
-    const unsub = onSnapshot(doc(db, 'users', uid), (snap) => {
-      if (!snap.exists()) { setAuthStatus('new'); return }
-      const d = snap.data()
-      if (d.status === 'approved') {
-        const exp = d.expiresAt?.toDate?.()
-        if (exp && exp < new Date()) setAuthStatus('expired')
-        else setAuthStatus('approved')
-      } else if (d.status === 'rejected') {
-        setAuthStatus('rejected')
-      } else if (d.status === 'disconnected') {
-        setAuthStatus('expired')
-      } else if (d.status === 'pending') {
-        setAuthStatus('pending')
-      } else {
-        setAuthStatus('new')
-      }
-    }, (err) => {
-      console.error('Firestore error:', err)
-      setAuthStatus('new')
-    })
-    return () => unsub()
-  }, [tgUser.id])
-
-  // ── Clock + lock timer + entry countdown ─────────────────────
+  // অ্যাপে ফিরলে বা পেন্ডিং থাকলে স্ট্যাটাস রিফ্রেশ (অনুমোদনের পর অটো প্রিমিয়াম দেখাবে)
   useEffect(() => {
-    const tick = setInterval(() => {
-      const now = new Date()
-      setLiveTime(now.toLocaleTimeString('en-GB'))
+    const onVis = () => { if (document.visibilityState === 'visible' && boot === 'ok') loadMe() }
+    document.addEventListener('visibilitychange', onVis)
+    const iv = setInterval(() => { if (me?.status === 'pending' || me?.pendingPayment) loadMe() }, 30000)
+    return () => { document.removeEventListener('visibilitychange', onVis); clearInterval(iv) }
+  }, [boot, me?.status, me?.pendingPayment, loadMe])
 
-      if (unlockTime) {
-        if (now < new Date(unlockTime)) {
-          setIsLocked(true)
-        } else {
-          // আনলক হলো → নতুন সেশনের জন্য profit রিসেট (নইলে সাথে সাথে আবার লক হতো)
-          setIsLocked(false)
-          setUnlockTime(null)
-          localStorage.removeItem('unlock_time')
-          const fresh = emptyScore()
-          setScore(fresh)
-          localStorage.setItem('trade_score', JSON.stringify(fresh))
-        }
-      }
-
-      setFreeUsage(getFreeUsage())
-
-      if (entryAt) {
-        const left = Math.max(0, Math.ceil((entryAt - Date.now()) / 1000))
-        setEntryLeft(left)
-      }
-    }, 1000)
-    return () => clearInterval(tick)
-  }, [unlockTime, entryAt])
-
-  useEffect(() => () => { if (resultTimerRef.current) clearTimeout(resultTimerRef.current) }, [])
-
-  // ── Twelve Data: validate key ───────────────────────────────
-  const checkKeyStatus = useCallback(async (key) => {
-    if (!key) { setKeyValid(null); return }
-    setKeyChecking(true)
-    try {
-      const res = await fetch(`${TD_BASE}/api_usage?apikey=${encodeURIComponent(key)}`)
-      const data = await res.json()
-      if (data.code && data.code >= 400) {
-        setKeyValid(false)
-      } else {
-        setKeyValid(true)
-        if (typeof data.current_usage === 'number') {
-          setUsage(prev => ({ ...prev, count: data.current_usage }))
-        }
-        setPlanLimit(800)
-      }
-    } catch (_) {
-      setKeyValid(false)
-    } finally {
-      setKeyChecking(false)
-    }
+  // ── ঘড়ি ──
+  useEffect(() => {
+    const iv = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(iv)
   }, [])
 
+  // ── দিন বদলালে নতুন দিনের হিসাব ──
   useEffect(() => {
-    if (apiKey) checkKeyStatus(apiKey)
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+    if (bank.date !== dhakaDate()) setBank((b) => ({ ...freshBank(b.balance), level: b.level, lockUntil: b.lockUntil }))
+  }, [now]) // eslint-disable-line
 
-  const handleSaveKey = () => {
-    const trimmed = keyInput.trim()
-    if (!trimmed) return
-    localStorage.setItem('td_api_key', trimmed)
-    const savedAt = new Date().toISOString()
-    localStorage.setItem('td_key_saved_date', savedAt)
-    setApiKey(trimmed)
-    setKeySavedDate(savedAt)
-    setKeyInput('')
-    setConnStatus('READY')
-    checkKeyStatus(trimmed)
-  }
+  // ── লক ──
+  const locked = bank.lockUntil > now
+  useEffect(() => {
+    if (bank.lockUntil && bank.lockUntil <= now) setBank((b) => ({ ...b, lockUntil: 0 }))
+  }, [now]) // eslint-disable-line
 
-  const handleDeleteKey = () => {
-    if (!window.confirm('API key মুছে ফেলবেন?')) return
-    localStorage.removeItem('td_api_key')
-    localStorage.removeItem('td_key_saved_date')
-    setApiKey('')
-    setKeySavedDate(null)
-    setKeyValid(null)
-    setConnStatus('API KEY লাগবে')
-  }
+  // ── মার্কেট বদলালে চার্ট লোড (১টি ক্রেডিট) ──
+  useEffect(() => {
+    store.set('qx_market', market.td)
+    if (!tdKey || boot !== 'ok') return undefined
+    const h = setTimeout(async () => {
+      const r = await fetchCandles(market.td, tdKey, { size: 150 })
+      if (!r.ok) return
+      const closed = closedCandles(r.candles)
+      setCandles(closed)
+      setSig(null); setGhost(null); setLate(false)
+      try { setSig((s) => s || null) } catch { /* ignore */ }
+    }, 600)
+    return () => clearTimeout(h)
+  }, [market, tdKey, boot])
 
-  const handleSaveGeminiKey = () => {
-    const trimmed = geminiKeyInput.trim()
-    if (!trimmed) return
-    localStorage.setItem('gemini_api_key', trimmed)
-    setGeminiKey(trimmed)
-    setGeminiKeyInput('')
-  }
+  // ── ফলাফল প্রয়োগ ──
+  const applyResult = useCallback((outcome) => {
+    const tr = store.get('qx_trade', null)
+    const amount = tr?.amount || 0
+    setBank((b) => {
+      let { balance, win, loss, level, lockUntil } = b
+      if (outcome === 'win') { balance += amount * PAYOUT; win += 1; level = 1 }
+      else if (outcome === 'loss') { balance -= amount; loss += 1; level = level >= APP_MAX_STEPS ? 1 : level + 1 }
+      balance = +balance.toFixed(2)
+      const profit = balance - b.dayStart
+      if (profit >= (b.dayStart * DAILY_TARGET_PCT) / 100 || -profit >= (b.dayStart * STOP_PCT) / 100) lockUntil = Date.now() + 12 * 3600 * 1000
+      return { ...b, balance, win, loss, level, lockUntil }
+    })
+    setTrade(null)
+    setNeedManual(false)
+    setStatus({ k: outcome === 'win' ? 'st.win' : outcome === 'loss' ? 'st.loss' : 'st.ready', extra: '' })
+    haptic(outcome === 'win' ? 'success' : outcome === 'loss' ? 'error' : 'light')
+  }, [])
 
-  const handleDeleteGeminiKey = () => {
-    if (!window.confirm('Gemini API key মুছে ফেলবেন?')) return
-    localStorage.removeItem('gemini_api_key')
-    setGeminiKey('')
-  }
+  // ── ফলাফল অটো-যাচাই: এন্ট্রি ক্যান্ডেল বন্ধ হওয়ার ~৬৫ সেকেন্ড পর ──
+  useEffect(() => {
+    if (!trade || checkingRef.current) return
+    if (now < (trade.entryTime + 65) * 1000) return
+    if (!tdKey) { setNeedManual(true); return }
+    checkingRef.current = true
+    ;(async () => {
+      const r = await fetchCandles(trade.symbol, tdKey, { size: 6 })
+      checkingRef.current = false
+      if (!r.ok) { setNeedManual(true); return }
+      const c = r.candles.find((x) => candleTime(x) === trade.entryTime)
+      if (!c || candleTime(c) + 60 > Date.now() / 1000) { if (now > (trade.entryTime + 240) * 1000) setNeedManual(true); return }
+      const o = parseFloat(c.open); const cl = parseFloat(c.close)
+      if (cl === o) applyResult('tie')
+      else applyResult((cl > o) === (trade.dir === 'CALL') ? 'win' : 'loss')
+    })()
+  }, [now, trade, tdKey, applyResult])
 
-  const daysUsingKey = keySavedDate
-    ? Math.max(0, Math.floor((Date.now() - new Date(keySavedDate)) / 86400000))
-    : null
+  // ── সিগনাল ──
+  const generate = useCallback(async () => {
+    if (busyRef.current) return
+    if (!tdKey) { setShowSettings(true); setStatus({ k: 'st.needKey', extra: '' }); return }
+    if (locked) return
+    if (!isPremium && me && me.freeLeft !== null && me.freeLeft <= 0) { setStatus({ k: 'st.freeLimit', extra: '' }); setShowPay(true); return }
 
-  // ── Twelve Data: fetch candles ──────────────────────────────
-  const fetchCandles = useCallback(async (symbol) => {
-    const url = `${TD_BASE}/time_series?symbol=${encodeURIComponent(symbol)}&interval=1min&outputsize=${CANDLE_COUNT}&apikey=${apiKey}`
-    const res = await fetch(url)
-    const data = await res.json()
-
-    if (data.status === 'error' || (data.code && data.code >= 400)) {
-      throw new Error(data.message || 'Twelve Data API error')
-    }
-    if (!data.values || !Array.isArray(data.values)) {
-      throw new Error('কোনো ডেটা পাওয়া যায়নি')
-    }
-
-    bumpStoredUsage()
-    setUsage(getStoredUsage())
-
-    const chronological = data.values.slice().reverse().map(v => ({
-      open: v.open, high: v.high, low: v.low, close: v.close, datetime: v.datetime,
-    }))
-    // শেষ বার (চলমান ক্যান্ডেল) বাদ — শুধু বন্ধ হওয়া ক্যান্ডেল দিয়ে হিসাব
-    return chronological.slice(0, -1)
-  }, [apiKey])
-
-  // ── Result check (একবারই, পোলিং নয়) ───────────────────────
-  const checkResult = useCallback(async (predDirection, symbol) => {
-    if (!apiKey) return
-    try {
-      const url = `${TD_BASE}/time_series?symbol=${encodeURIComponent(symbol)}&interval=1min&outputsize=3&apikey=${apiKey}`
-      const res = await fetch(url)
-      const data = await res.json()
-      bumpStoredUsage()
-      setUsage(getStoredUsage())
-
-      if (data.status === 'error' || !data.values) return
-      const chronological = data.values.slice().reverse()
-      const closed = chronological[chronological.length - 2] // শেষ বন্ধ হওয়া ক্যান্ডেল = আমাদের ট্রেডের ক্যান্ডেল
-      if (!closed) return
-
-      const actual = parseFloat(closed.close) > parseFloat(closed.open) ? 'CALL' : 'PUT'
-      const isWin = predDirection === actual
-      const lvl = mLevelRef.current
-
-      setScore(prev => {
-        const base = prev.date === localDateStr() ? prev : emptyScore()
-        const change = isWin ? parseFloat((lvl * 0.85).toFixed(2)) : -lvl
-        const updated = {
-          win: isWin ? base.win + 1 : base.win,
-          loss: isWin ? base.loss : base.loss + 1,
-          profit: parseFloat((base.profit + change).toFixed(2)),
-          date: localDateStr(),
-        }
-        localStorage.setItem('trade_score', JSON.stringify(updated))
-        if (updated.profit >= dailyTargetRef.current) {
-          const lock = new Date(Date.now() + 12 * 3600 * 1000).toISOString()
-          setUnlockTime(lock); localStorage.setItem('unlock_time', lock)
-        }
-        return updated
-      })
-
-      setMLevel(prev => isWin ? 1 : prev === 1 ? 2.5 : prev === 2.5 ? 5.5 : 1)
-      setLastPred(null)
-      setEntryAt(null)
-      setEntryLeft(0)
-      setSigData(prev => ({ direction: null, strength: prev.strength, breakdown: prev.breakdown, confidence: prev.confidence }))
-      setPredictedCandles(null)
-      setPredictedReason('')
-      setConnStatus(isWin ? 'WIN ✅' : 'LOSS ❌')
-    } catch (e) {
-      console.error('checkResult error:', e)
-    }
-  }, [apiKey])
-
-  // ── সিগনাল জেনারেশন ───────────────────────────────────────
-  // নিয়ম: ইঞ্জিন সিদ্ধান্ত নেয়। Gemini শুধু যাচাই করে (সর্বোচ্চ ৮ সেকেন্ড)।
-  //  • ইঞ্জিনে সিগনাল নেই        → ট্রেড নয়
-  //  • Gemini উল্টো বললে         → ট্রেড নয়
-  //  • Gemini ধীর/ব্যর্থ          → ইঞ্জিনের সিগনালই (দেরি নয়)
-  const generateSignal = useCallback(async () => {
-    if (!apiKey) { setConnStatus('API KEY লাগবে'); setShowSettings(true); return }
-    if (isLocked) return
-    if (usage.count >= planLimit) { setConnStatus('DAILY LIMIT শেষ ❌'); return }
-
-    if (!isPremium) {
-      const fu = getFreeUsage()
-      if (fu.count >= FREE_DAILY_SIGNAL_LIMIT) {
-        setConnStatus('ফ্রি লিমিট শেষ ❌')
-        setShowPaymentModal(true)
-        return
-      }
-    }
-
+    busyRef.current = true
     setScanning(true)
-    setConnStatus('ডেটা আনা হচ্ছে...')
-    setPredictedCandles(null)
-    setPredictedReason('')
-    setEntryAt(null)
-
-    const symbol = selected.td
-
+    setLate(false); setGhost(null); setSig(null); setBt(null)
+    setStatus({ k: 'st.fetching', extra: '' })
+    const t0 = Date.now()
     try {
-      const candles = await fetchCandles(symbol)
-      if (candles.length < MIN_CANDLES) {
-        setConnStatus('পর্যাপ্ত ডেটা নেই ❌')
-        return
+      const r = await fetchCandles(market.td, tdKey, { size: 150 })
+      if (!r.ok) { setStatus({ k: 'st.error', extra: tErr(lang, r.error) }); return }
+      const closed = closedCandles(r.candles)
+      setCandles(closed)
+      if (closed.length < MIN_CANDLES) { setStatus({ k: 'st.noSignal', extra: L('why.few') }); return }
+
+      const res = runSignalEngine(closed)
+      setSig(res)
+      setTookMs(Date.now() - t0)
+      if (!res.direction) { setStatus({ k: 'st.noSignal', extra: res.reason ? L(`why.${res.reason}`) : '' }); return }
+
+      // দেরি-চেক: এন্ট্রি ক্যান্ডেল শুরুর অনেক পরে হলে ট্রেড নয়, কোটাও কাটবে না
+      const lateBy = Date.now() / 1000 - res.entryTime
+      if (lateBy > LATE_AFTER_SEC) { setLate(true); setStatus({ k: 'st.noSignal', extra: L('sig.late') }); return }
+
+      // ফ্রি কোটা সার্ভারে গণনা
+      if (!isPremium) {
+        const c = await consumeSignal()
+        if (!c.ok || c.ok === false) { setStatus({ k: 'st.freeLimit', extra: '' }); setShowPay(true); return }
+        if (c.left !== undefined) setMe((m) => (m ? { ...m, freeLeft: c.left } : m))
+        if (c.ok && c.left === 0 && c.unlimited !== true) { /* শেষ ফ্রি সিগনাল */ }
       }
+      setTookMs(Date.now() - t0)
+      setStatus({ k: 'st.signalReady', extra: '' })
+      haptic('success')
 
-      const result = runSignalEngine(candles)
-      setChartCandles(candles)
+      const b = bankRef.current
+      const base = baseTrade(b.dayStart)
+      const amount = b.level === 1 ? base : recoveryTrade(base, b.level)
+      setTrade({ symbol: market.td, name: market.name, dir: res.direction, entryTime: res.entryTime, amount, level: b.level })
 
-      // ধাপ ১: ইঞ্জিনেই সিগনাল নেই → এখানেই শেষ, কোটা কাটবে না
-      if (!result.direction) {
-        setSigData({ ...result, direction: null })
-        setConnStatus('⏸ নিশ্চিত সিগনাল নেই — আবার চেষ্টা করুন')
-        return
-      }
-
-      // ধাপ ২: Gemini যাচাই (সময়সীমা সহ)
-      let finalConfidence = result.confidence
-      let geminiNote = ''
-
-      if (geminiKey) {
-        setConnStatus('Gemini যাচাই করছে (সর্বোচ্চ ৮ সেকেন্ড)...')
-        setPredicting(true)
-        let pred = null
-        try {
-          pred = await withTimeout(
-            predictNextCandles(geminiKey, selected.name, candles, result),
-            GEMINI_TIMEOUT_MS
-          )
-        } catch (e) {
-          console.warn('Gemini error:', e)
-        }
-        setPredicting(false)
-
-        if (pred && !pred.timedOut && pred.ok) {
-          const gemDir = pred.candle1.close > pred.candle1.open ? 'CALL' : 'PUT'
-          if (gemDir !== result.direction) {
-            // দুজনে না মিললে ট্রেড নয়
-            setSigData({ ...result, direction: null })
-            setPredictedCandles([pred.candle1, pred.candle2])
-            setPredictedReason(pred.reason)
-            setConnStatus('⏸ ইঞ্জিন ও Gemini মেলেনি — ট্রেড নয়')
-            return
-          }
-          setPredictedCandles([pred.candle1, pred.candle2])
-          setPredictedReason(pred.reason)
-          finalConfidence = Math.round((result.confidence + pred.confidence) / 2)
-        } else {
-          geminiNote = pred?.timedOut ? 'Gemini ধীর' : 'Gemini ব্যর্থ'
-        }
-      }
-
-      const finalDir = result.direction
-      setSigData({ ...result, direction: finalDir, confidence: finalConfidence })
-      setConnStatus(geminiNote ? `CONNECTED ✅ (${geminiNote}, ইঞ্জিন সিগনাল)` : 'CONNECTED ✅')
-
-      if (!isPremium) setFreeUsage(bumpFreeUsage())
-      setLastPred(finalDir)
-      try { new Audio('https://actions.google.com/sounds/v1/alarms/beep_short.ogg').play() } catch (_) {}
-
-      // এন্ট্রি: পরের মিনিটের শুরুতে। রেজাল্ট: সেই ক্যান্ডেল বন্ধ হওয়ার ৫ সেকেন্ড পর।
-      const secToNextMinute = 60 - new Date().getSeconds()
-      setEntryAt(Date.now() + secToNextMinute * 1000)
-      setEntryLeft(secToNextMinute)
-
-      if (resultTimerRef.current) clearTimeout(resultTimerRef.current)
-      resultTimerRef.current = setTimeout(
-        () => { checkResult(finalDir, symbol) },
-        (secToNextMinute + TRADE_SECONDS + 5) * 1000
-      )
-    } catch (e) {
-      console.error(e)
-      setConnStatus(/invalid api key/i.test(e.message) ? 'API KEY ভুল ❌' : 'ERROR ❌')
-      setPredicting(false)
+      // Gemini ghost — ব্যাকগ্রাউন্ডে (সিগনাল আটকায় না)
+      setGhostBusy(true)
+      predictNextCandles(loadGeminiKeys(), market.name, closed, res, { lang })
+        .then((p) => {
+          setGhost(p)
+          if (p.ok && p.agrees === false) haptic('warning')
+        })
+        .catch(() => {})
+        .finally(() => setGhostBusy(false))
     } finally {
+      busyRef.current = false
       setScanning(false)
     }
-  }, [apiKey, geminiKey, selected, isLocked, usage, planLimit, fetchCandles, isPremium, checkResult]) // eslint-disable-line
+  }, [tdKey, locked, isPremium, me, market, lang]) // eslint-disable-line
 
-  // ── Loading screen ────────────────────────────────────────────
-  if (authStatus === 'loading') {
+  // ── সেটিংস অ্যাকশন ──
+  const saveKeys = () => {
+    const g = cleanKeys(draftG)
+    saveGeminiKeys(g); setGKeys(g)
+    if (draftTd.trim()) { saveTwelveKey(draftTd.trim()); setTdKey(draftTd.trim()); setDraftTd('') }
+    warmUp(g)
+    setSavedMsg(true); setTimeout(() => setSavedMsg(false), 1800)
+    haptic('success')
+  }
+  const delTd = () => { if (window.confirm(L('set.deleteConfirm'))) { saveTwelveKey(''); setTdKey(''); setTdTest(null); setCandles([]) } }
+  const testG = async (i) => {
+    const k = draftG[i].trim()
+    if (!k) return
+    setGTest((s) => ({ ...s, [i]: { busy: true } }))
+    const r = await testGeminiKey(k)
+    setGTest((s) => ({ ...s, [i]: r }))
+  }
+  const testTd = async () => {
+    const k = draftTd.trim() || tdKey
+    setTdTest({ busy: true })
+    setTdTest(await testTwelveKey(k))
+  }
+  const runBacktest = async () => {
+    if (!tdKey) return
+    setBt({ busy: true })
+    const r = await fetchCandles(market.td, tdKey, { size: 700 })
+    if (!r.ok) { setBt({ err: r.error }); return }
+    const closed = closedCandles(r.candles)
+    setTimeout(() => setBt({ ...backtestEngine(closed, { maxScans: 500 }), n: closed.length }), 30)
+  }
+
+  // ── গণনা ──
+  const entryMs = (sig?.entryTime || 0) * 1000
+  const entryLeft = sig?.direction && entryMs ? Math.ceil((entryMs - now) / 1000) : 0
+  const base = baseTrade(bank.dayStart)
+  const curAmount = bank.level === 1 ? base : recoveryTrade(base, bank.level)
+  const target = Math.round((bank.dayStart * DAILY_TARGET_PCT) / 100)
+  const profit = +(bank.balance - bank.dayStart).toFixed(2)
+  const dir = sig?.direction
+  const sigColor = dir === 'CALL' ? C.green : dir === 'PUT' ? C.red : C.muted
+  const frvp = sig?.frvp || null
+  const voteTxt = (v) => (v === 'BULL' ? L('vote.BULL') : v === 'BEAR' ? L('vote.BEAR') : v === 'NEUTRAL' ? L('vote.NEUTRAL') : v === 'weak ↑' ? L('vote.weakUp') : L('vote.weakDown'))
+  const predicted = ghost ? [ghost.candle1, ghost.candle2] : null
+  const cats = useMemo(() => ['Major', 'Cross', 'Exotic', 'Crypto'], [])
+
+  // ── স্ক্রিন: লোড / এরর ──
+  if (boot === 'loading') {
     return (
-      <div style={{ background: C.bg, minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 12 }}>
-        <div style={{ fontSize: 32 }}>💹</div>
-        <div style={{ color: C.muted, fontSize: 13 }}>লোড হচ্ছে...</div>
+      <div style={{ background: C.bg, minHeight: '100dvh', display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 12, color: C.muted, padding: 20, textAlign: 'center' }}>
+        <div style={{ fontSize: 34 }}>💹</div>
+        <div style={{ fontSize: 13 }}>{slow ? L('app.waking') : L('app.loading')}</div>
+      </div>
+    )
+  }
+  if (boot === 'error') {
+    return (
+      <div style={{ background: C.bg, minHeight: '100dvh', display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 14, color: C.text, padding: 24, textAlign: 'center' }}>
+        <div style={{ fontSize: 34 }}>⚠️</div>
+        <div style={{ fontSize: 13, color: C.red }}>{inTelegram() ? tErr(lang, bootErr) : L('notice.notTelegram')}</div>
+        {inTelegram() && <Btn onClick={() => window.location.reload()} style={{ padding: '10px 20px', borderRadius: 8, background: C.gold, fontWeight: 800 }}>{L('common.retry')}</Btn>}
       </div>
     )
   }
 
-  const dir = sigData.direction
-  const str = sigData.strength
-  const conf = sigData.confidence
-  const isCall = dir === 'CALL'
-  const isPut = dir === 'PUT'
-  const sigColor = isCall ? C.green : isPut ? C.red : C.muted
-  const sigLabel =
-    scanning ? '⟳  স্ক্যান হচ্ছে...' :
-    isCall ? '▲  CALL  (UP)' :
-    isPut ? '▼  PUT  (DOWN)' :
-    lastPred ? '⏳  রেজাল্ট আসছে...' :
-    '—  সিগনাল জেনারেট করুন'
-
-  const handleReset = () => {
-    if (!window.confirm('স্কোর রিসেট করবেন?')) return
-    const e = emptyScore()
-    setScore(e)
-    localStorage.setItem('trade_score', JSON.stringify(e))
-    localStorage.removeItem('start_date')
-  }
-
-  const usagePct = Math.min(100, Math.round((usage.count / planLimit) * 100))
-  const freeRemaining = Math.max(0, FREE_DAILY_SIGNAL_LIMIT - freeUsage.count)
+  const statusColor = status.k.includes('win') || status.k === 'st.signalReady' || status.k === 'st.ready' ? C.green : status.k === 'st.loss' || status.k === 'st.error' || status.k.includes('Limit') ? C.red : C.gold
+  const links = config?.links || {}
 
   return (
-    <div style={{ background: C.bg, color: C.text, fontFamily: "'Inter',sans-serif", minHeight: '100vh', overflowX: 'hidden' }}>
-
-      {/* ── HEADER ── */}
-      <header style={{
-        display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-        padding: '8px 14px', background: C.card, borderBottom: `1px solid ${C.border}`,
-        fontSize: 11, fontWeight: 700, gap: 6,
-      }}>
-        <span style={{ color: connStatus.includes('✅') || connStatus === 'READY' ? C.green : connStatus.includes('❌') ? C.red : C.gold, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {connStatus}
+    <div style={{ background: C.bg, color: C.text, fontFamily: "'Inter',sans-serif", minHeight: '100dvh', overflowX: 'hidden' }}>
+      {/* ── হেডার ── */}
+      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: C.card, borderBottom: `1px solid ${C.border}`, fontSize: 11, fontWeight: 700, gap: 6 }}>
+        <span style={{ color: statusColor, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, minWidth: 0 }}>
+          {L(status.k)}{status.extra ? ` · ${status.extra}` : ''}
         </span>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-          {isPremium ? (
-            <span style={{ color: C.gold, fontWeight: 900, fontSize: 13, letterSpacing: '0.02em' }}>
-              💎★★★★★
-            </span>
-          ) : (
-            <button onClick={() => setShowPaymentModal(true)} style={{
-              background: `linear-gradient(90deg, ${C.gold}, #ffd76a)`, color: '#000',
-              border: 'none', borderRadius: 6, padding: '4px 10px', fontWeight: 800, fontSize: 11, cursor: 'pointer',
-            }}>⬆️ Upgrade</button>
-          )}
-
-          <button onClick={() => setShowRules(true)} aria-label="Rules" style={{
-            background: C.panel, border: `1px solid ${C.border}`, color: C.gold,
-            borderRadius: 6, padding: '4px 8px', fontSize: 13, cursor: 'pointer', lineHeight: 1,
-          }}>📜</button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          {isPremium
+            ? <span style={{ color: C.gold, fontWeight: 900 }}>💎</span>
+            : <Btn onClick={() => setShowPay(true)} style={{ background: `linear-gradient(90deg, ${C.gold}, #ffd76a)`, color: '#000', borderRadius: 6, padding: '5px 9px', fontWeight: 800, fontSize: 11 }}>{L('hdr.upgrade')}</Btn>}
+          <Btn onClick={() => setLang(lang === 'bn' ? 'en' : 'bn')} style={{ background: C.panel, border: `1px solid ${C.border}`, color: C.text, borderRadius: 6, padding: '5px 8px', fontSize: 11, fontWeight: 800 }}>{lang === 'bn' ? 'EN' : 'বাং'}</Btn>
+          <Btn onClick={() => setShowRules(true)} aria-label={L('hdr.rules')} style={{ background: C.panel, border: `1px solid ${C.border}`, color: C.gold, borderRadius: 6, padding: '4px 8px', fontSize: 13 }}>📜</Btn>
         </div>
-
-        <span style={{ color: C.muted, fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>{liveTime}</span>
       </header>
 
-      {/* ── SUB-HEADER ── */}
-      <div style={{
-        display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-        padding: '6px 14px', background: '#0d1117', borderBottom: `1px solid ${C.border}`,
-        fontSize: 10.5,
-      }}>
-        <span style={{ color: C.gold, fontWeight: 700 }}>🎯 লক্ষ্য: ৳{dailyTarget}</span>
-        {isPremium ? (
-          <span style={{ color: C.green, fontWeight: 700 }}>✅ প্রিমিয়াম সক্রিয় — আনলিমিটেড সিগনাল</span>
-        ) : (
-          <span style={{ color: freeRemaining === 0 ? C.red : C.muted, fontWeight: 700 }}>
-            🆓 ফ্রি সিগনাল বাকি: {freeRemaining}/{FREE_DAILY_SIGNAL_LIMIT}
-          </span>
-        )}
+      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 12px', background: '#0d1117', borderBottom: `1px solid ${C.border}`, fontSize: 10.5, gap: 6 }}>
+        <span style={{ color: C.gold, fontWeight: 700 }}>{L('hdr.target', { n: fmt(target) })}</span>
+        {isPremium
+          ? <span style={{ color: C.green, fontWeight: 700 }}>{L('hdr.premium', { d: me?.daysLeft ?? 0 })}</span>
+          : <span style={{ color: (me?.freeLeft ?? 0) === 0 ? C.red : C.muted, fontWeight: 700 }}>{L('hdr.freeLeft', { n: me?.freeLeft ?? 0, max: me?.freeLimit ?? config?.freeDaily ?? 3 })}</span>}
       </div>
 
-      {/* ── notice banners ── */}
-      {authStatus === 'pending' && (
-        <div style={{ background: '#1a1200', borderBottom: `1px solid ${C.gold}33`, color: C.gold, fontSize: 11, padding: '8px 14px', textAlign: 'center' }}>
-          ⏳ আপনার পেমেন্ট রিভিউতে আছে — কনফার্ম হলে প্রিমিয়াম অ্যাক্টিভ হবে
-        </div>
-      )}
-      {authStatus === 'rejected' && (
-        <div style={{ background: '#2a0000', borderBottom: `1px solid ${C.red}33`, color: C.red, fontSize: 11, padding: '8px 14px', textAlign: 'center' }}>
-          ❌ আপনার আগের পেমেন্ট রিজেক্ট হয়েছে — আবার চেষ্টা করতে Upgrade বাটনে চাপুন
-        </div>
-      )}
-      {authStatus === 'expired' && (
-        <div style={{ background: '#1a1200', borderBottom: `1px solid ${C.gold}33`, color: C.gold, fontSize: 11, padding: '8px 14px', textAlign: 'center' }}>
-          ⚠️ আপনার প্রিমিয়াম মেয়াদ শেষ হয়েছে — ফ্রি টায়ারে ফিরিয়ে আনা হয়েছে
-        </div>
-      )}
+      {me?.status === 'pending' && <div style={{ background: '#1a1200', color: C.gold, fontSize: 11, padding: '8px 12px', textAlign: 'center' }}>{L('notice.pending')}</div>}
+      {me?.status === 'rejected' && <div style={{ background: '#2a0000', color: C.red, fontSize: 11, padding: '8px 12px', textAlign: 'center' }}>{L('notice.rejected')}</div>}
+      {me?.status === 'expired' && <div style={{ background: '#1a1200', color: C.gold, fontSize: 11, padding: '8px 12px', textAlign: 'center' }}>{L('notice.expired')}</div>}
+      {isPremium && me?.daysLeft > 0 && me.daysLeft <= 3 && <div style={{ background: '#1a1200', color: C.gold, fontSize: 11, padding: '8px 12px', textAlign: 'center' }}>{L('notice.expiring', { d: me.daysLeft })}</div>}
 
-      {/* ── CHART ── */}
-      <div style={{ height: '34vh', background: '#0d1117' }}>
-        <iframe
-          key={selected.td}
-          src={`https://s.tradingview.com/widgetembed/?symbol=${selected.tv}&theme=dark&hide_top_toolbar=1&save_image=0`}
-          width="100%" height="100%" style={{ border: 'none', display: 'block' }}
-          title="chart"
-        />
+      {/* ── স্কোর ── */}
+      <div style={{ display: 'flex', gap: 6, padding: '10px 12px 0' }}>
+        {[
+          { l: L('score.win'), v: bank.win, c: C.green },
+          { l: L('score.loss'), v: bank.loss, c: C.red },
+          { l: L('score.profit'), v: `${profit >= 0 ? '+' : ''}৳${fmt(profit)}`, c: profit >= 0 ? C.gold : C.red },
+          { l: L('score.balance'), v: `৳${fmt(bank.balance)}`, c: C.blue },
+        ].map((x) => (
+          <div key={x.l} style={{ flex: 1, padding: '8px 2px', borderRadius: 8, textAlign: 'center', background: C.panel, border: `1px solid ${x.c}22`, color: x.c, fontSize: 11, fontWeight: 800, minWidth: 0 }}>
+            <div style={{ color: '#4b5160', fontSize: 9, marginBottom: 3 }}>{x.l}</div>{x.v}
+          </div>
+        ))}
+        <Btn onClick={() => { if (window.confirm(L('score.resetConfirm'))) setBank((b) => ({ ...freshBank(b.balance), level: 1 })) }} style={{ padding: '0 10px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.muted, fontSize: 13 }}>↺</Btn>
       </div>
 
-      {/* ── AI GHOST-CANDLE ── */}
+      {/* ── চার্ট ── */}
       <div style={{ padding: '10px 12px 0' }}>
         <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${C.border}` }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <span style={{ fontSize: 10, color: C.muted, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-              🔮 AI প্রেডিক্টেড পরবর্তী ২ ক্যান্ডেল
-            </span>
-            {predicting && <span style={{ fontSize: 10, color: C.gold }}>⟳ Gemini ভাবছে...</span>}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 6 }}>
+            <span style={{ fontSize: 10, color: C.muted, fontWeight: 700 }}>{L('ghost.title')}</span>
+            {ghostBusy && <span style={{ fontSize: 10, color: C.gold }}>{L('ghost.thinking')}</span>}
           </div>
-          <GhostCandleChart candles={chartCandles} predicted={predictedCandles} height={200} />
-          {predictedReason && (
-            <div style={{ marginTop: 8, fontSize: 11, color: '#aaa', lineHeight: 1.5, textAlign: 'center' }}>
-              {predictedReason}
+          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} lang={lang} height={230} />
+          {ghost && (
+            <div style={{ marginTop: 8, fontSize: 11, color: '#aab', lineHeight: 1.5, textAlign: 'center' }}>
+              {ghost.reason}
+              {ghost.ok && (
+                <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>
+                  {L('ghost.model', { m: ghost.model, k: ghost.keyIndex, s: (ghost.ms / 1000).toFixed(1) })}
+                  {ghost.agrees === true && <div style={{ color: C.green }}>{L('ghost.agree')}</div>}
+                  {ghost.agrees === false && <div style={{ color: C.red, fontWeight: 700 }}>{L('ghost.disagree')}</div>}
+                </div>
+              )}
+              {!ghost.ok && <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>{L('ghost.engineOnly')}</div>}
             </div>
           )}
         </div>
       </div>
 
-      {/* ── SCORE ROW ── */}
-      <div style={{ display: 'flex', gap: 6, padding: '10px 12px 0' }}>
-        {[
-          { l: 'WIN', v: score.win, c: C.green },
-          { l: 'LOSS', v: score.loss, c: C.red },
-          { l: 'PROFIT', v: `$${score.profit}`, c: C.gold },
-        ].map(x => (
-          <div key={x.l} style={{
-            flex: 1, padding: '9px 4px', borderRadius: 8, textAlign: 'center',
-            background: C.panel, border: `1px solid ${x.c}22`,
-            color: x.c, fontSize: 11, fontWeight: 800,
-          }}>
-            <div style={{ color: '#444', fontSize: 9, marginBottom: 3 }}>{x.l}</div>
-            {x.v}
-          </div>
-        ))}
-        <button onClick={handleReset} style={{
-          padding: '0 10px', borderRadius: 8, background: C.panel,
-          border: `1px solid ${C.border}`, color: C.muted, fontSize: 11, cursor: 'pointer',
-        }}>↺</button>
-      </div>
-
-      {/* ── MAIN ── */}
-      <div style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-
-        {isLocked ? (
-          <div style={{
-            background: 'rgba(243,186,47,0.08)', border: `2px solid ${C.gold}`,
-            borderRadius: 14, padding: '28px 20px', textAlign: 'center',
-          }}>
-            <div style={{ fontSize: 32, marginBottom: 8 }}>🎯</div>
-            <div style={{ color: C.gold, fontWeight: 800, fontSize: 18 }}>লক্ষ্য অর্জিত!</div>
-            <div style={{ color: '#888', fontSize: 12, marginTop: 6 }}>
-              আনলক: {new Date(unlockTime).toLocaleTimeString()}
-            </div>
+      <div style={{ padding: '10px 12px 30px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {locked ? (
+          <div style={{ background: 'rgba(243,186,47,0.08)', border: `2px solid ${C.gold}`, borderRadius: 14, padding: '26px 18px', textAlign: 'center' }}>
+            <div style={{ fontSize: 30 }}>🎯</div>
+            <div style={{ color: C.gold, fontWeight: 800, fontSize: 18, marginTop: 6 }}>{L('lock.title')}</div>
+            <div style={{ color: C.muted, fontSize: 12, marginTop: 6 }}>{L('lock.until', { time: new Date(bank.lockUntil).toLocaleTimeString() })}</div>
           </div>
         ) : (
           <>
-            {/* ── SIGNAL CARD ── */}
-            <div style={{
-              borderRadius: 14, padding: '16px', background: C.card,
-              border: `2px solid ${isCall ? C.green : isPut ? C.red : C.border}`,
-              boxShadow: isCall ? `0 0 24px ${C.green}33` : isPut ? `0 0 24px ${C.red}33` : 'none',
-              transition: 'all 0.4s',
-            }}>
-              <div style={{ textAlign: 'center', fontSize: 20, fontWeight: 900, color: sigColor, marginBottom: 10, letterSpacing: '0.04em' }}>
-                {sigLabel}
+            {/* ── সিগনাল কার্ড ── */}
+            <div style={{ borderRadius: 14, padding: 16, background: C.card, border: `2px solid ${dir ? sigColor : C.border}`, boxShadow: dir ? `0 0 24px ${sigColor}33` : 'none' }}>
+              <div style={{ textAlign: 'center', fontSize: 20, fontWeight: 900, color: sigColor, marginBottom: 10 }}>
+                {scanning ? L('sig.scanning') : dir === 'CALL' ? L('sig.call') : dir === 'PUT' ? L('sig.put') : trade && !dir ? L('sig.waiting') : L('sig.none')}
               </div>
 
-              {dir && entryAt && (
-                <div style={{ textAlign: 'center', marginBottom: 10, fontSize: 12, fontWeight: 800, color: entryLeft > 0 ? C.gold : C.green }}>
-                  {entryLeft > 0
-                    ? `⏱ নতুন ক্যান্ডেল শুরু হতে ${entryLeft} সেকেন্ড — তখন এন্ট্রি নিন`
-                    : '🟢 এখনই এন্ট্রি (ক্যান্ডেল চলছে)'}
-                </div>
+              {dir && !late && (
+                <>
+                  <div style={{ textAlign: 'center', marginBottom: 8, fontSize: 12, fontWeight: 800, color: entryLeft > 0 ? C.gold : C.green }}>
+                    {entryLeft > 0 ? L('sig.entryIn', { s: entryLeft }) : L('sig.entryNow')}
+                  </div>
+                  <div style={{ textAlign: 'center', marginBottom: 8, fontSize: 11, color: C.muted }}>
+                    {L('sig.entryCandle', { time: new Date(entryMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) })} · {market.name}
+                  </div>
+                  <div style={{ textAlign: 'center', marginBottom: 10 }}>
+                    <span style={{ background: `${sig.confidence >= 80 ? C.green : C.gold}22`, color: sig.confidence >= 80 ? C.green : C.gold, border: `1px solid ${sig.confidence >= 80 ? C.green : C.gold}55`, borderRadius: 20, padding: '3px 14px', fontSize: 11, fontWeight: 700 }}>
+                      {L('sig.confidence', { n: sig.confidence })}
+                    </span>
+                  </div>
+                  <div style={{ textAlign: 'center', fontSize: 12, fontWeight: 800, color: C.gold, marginBottom: 8 }}>
+                    {trade?.level > 1 ? L('sig.martingale', { n: trade.level, amt: fmt(trade.amount) }) : L('sig.trade', { amt: fmt(trade?.amount || curAmount) })}
+                  </div>
+                </>
               )}
 
-              {dir && (
-                <div style={{ textAlign: 'center', marginBottom: 10 }}>
-                  <span style={{
-                    background: conf >= 80 ? `${C.green}22` : `${C.gold}22`,
-                    color: conf >= 80 ? C.green : C.gold,
-                    border: `1px solid ${conf >= 80 ? C.green : C.gold}55`,
-                    borderRadius: 20, padding: '3px 14px', fontSize: 11, fontWeight: 700,
-                  }}>{conf}% কনফিডেন্স</span>
-                </div>
+              {late && <div style={{ textAlign: 'center', color: C.red, fontWeight: 800, fontSize: 12, marginBottom: 8 }}>{L('sig.late')}</div>}
+
+              {sig && !dir && sig.reason && !scanning && (
+                <div style={{ textAlign: 'center', color: C.muted, fontSize: 12, marginBottom: 8 }}>{L(`why.${sig.reason}`)}</div>
               )}
 
-              <div style={{ marginBottom: 12 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, color: C.muted, marginBottom: 3 }}>
-                  <span>PUT ↓</span>
-                  <span style={{ color: C.gold, fontWeight: 700 }}>শক্তি {str}%</span>
-                  <span>↑ CALL</span>
-                </div>
-                <div style={{ height: 7, borderRadius: 4, background: '#0d1117', position: 'relative', overflow: 'hidden' }}>
-                  <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: `${Math.max(0, 50 - str)}%`, background: str <= 35 ? C.red : `${C.red}44`, borderRadius: '4px 0 0 4px', transition: 'width 0.5s' }} />
-                  <div style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: `${Math.max(0, str - 50)}%`, background: str >= 65 ? C.green : `${C.green}44`, borderRadius: '0 4px 4px 0', transition: 'width 0.5s' }} />
-                  <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 2, background: C.border, transform: 'translateX(-50%)' }} />
-                </div>
-              </div>
-
-              {Object.keys(sigData.breakdown).length > 0 && (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 6px', marginBottom: 8 }}>
-                  {Object.entries(sigData.breakdown).map(([k, v]) => (
-                    <div key={k} style={{
-                      display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                      fontSize: 9.5, padding: '5px 7px', borderRadius: 5, background: '#0d1117',
-                      overflow: 'hidden', gap: 4,
-                    }}>
-                      <span style={{ color: '#555', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{k}</span>
-                      <span style={{
-                        color: v.includes('BULL') ? C.green : v.includes('BEAR') ? C.red : C.muted,
-                        fontWeight: 700, whiteSpace: 'nowrap', fontSize: 9,
-                      }}>{v}</span>
+              {sig && sig.votes?.length > 0 && (
+                <>
+                  <div style={{ marginBottom: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, color: C.muted, marginBottom: 3 }}>
+                      <span>PUT ↓</span><span style={{ color: C.gold, fontWeight: 700 }}>{L('sig.strength', { n: sig.strength })}</span><span>↑ CALL</span>
                     </div>
-                  ))}
-                </div>
+                    <div style={{ height: 7, borderRadius: 4, background: '#0d1117', position: 'relative', overflow: 'hidden' }}>
+                      <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: `${Math.max(0, 50 - sig.strength)}%`, background: sig.strength <= 35 ? C.red : `${C.red}44` }} />
+                      <div style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: `${Math.max(0, sig.strength - 50)}%`, background: sig.strength >= 65 ? C.green : `${C.green}44` }} />
+                      <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 2, background: C.border }} />
+                    </div>
+                    {sig.regime && <div style={{ textAlign: 'center', fontSize: 10, color: C.muted, marginTop: 4 }}>{L(`sig.regime.${sig.regime}`)}{sig.adx ? ` · ADX ${sig.adx}` : ''}</div>}
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 6px', marginBottom: 6 }}>
+                    {Object.entries(sig.breakdown).map(([k, v]) => (
+                      <div key={k} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, padding: '5px 7px', borderRadius: 5, background: '#0d1117', gap: 4 }}>
+                        <span style={{ color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{k}</span>
+                        <span style={{ color: v === 'BULL' ? C.green : v === 'BEAR' ? C.red : C.muted, fontWeight: 700, whiteSpace: 'nowrap', fontSize: 9 }}>{voteTxt(v)}</span>
+                      </div>
+                    ))}
+                  </div>
+                  {tookMs > 0 && <div style={{ textAlign: 'center', fontSize: 10, color: C.muted }}>{L('sig.speed', { s: (tookMs / 1000).toFixed(1) })}</div>}
+                </>
               )}
 
-              {mLevel > 1 && (
-                <div style={{ textAlign: 'center', fontSize: 11, color: C.gold, fontWeight: 700 }}>
-                  💰 মার্টিঙ্গেল: {mLevel}x
+              {/* FRVP সারাংশ */}
+              {frvp && (
+                <div style={{ marginTop: 10, background: '#0d1117', borderRadius: 8, padding: '8px 10px', fontSize: 10.5, lineHeight: 1.7, color: '#aab' }}>
+                  <div style={{ color: C.gold, fontWeight: 800, marginBottom: 2 }}>{L('vp.title')} · {frvp.source === 'real' ? L('vp.real') : L('vp.proxy')}</div>
+                  <div>{L('vp.range', { n: sig.lastTime ? Math.max(1, candles.length - frvp.anchorIdx) : '—' })} · {L('vp.vote', { v: frvp.vote.toFixed(2) })}</div>
+                  <div>{L('vp.poc', { p: frvp.poc.toFixed(5) })}</div>
+                  <div style={{ color: frvp.support ? C.green : C.muted }}>{frvp.support ? L('vp.support', { p: frvp.support.price.toFixed(5) }) : ''}</div>
+                  <div style={{ color: frvp.resistance ? C.red : C.muted }}>{frvp.resistance ? L('vp.resistance', { p: frvp.resistance.price.toFixed(5) }) : ''}</div>
+                  {!frvp.support && !frvp.resistance && <div>{L('vp.noZone')}</div>}
                 </div>
               )}
+              <div style={{ textAlign: 'center', fontSize: 9.5, color: '#4b5160', marginTop: 10 }}>{L('sig.disclaimer')}</div>
             </div>
 
-            {/* ── MARKET SELECT ── */}
-            <select value={selected.td} onChange={e => setSelected(forexMarkets.find(m => m.td === e.target.value))}
+            {/* ── ফলাফল (ম্যানুয়াল ব্যাকআপ) ── */}
+            {trade && now >= (trade.entryTime + 65) * 1000 && (
+              <div style={{ background: C.card, border: `1px solid ${C.gold}55`, borderRadius: 12, padding: 12, textAlign: 'center' }}>
+                <div style={{ fontSize: 12, color: C.gold, fontWeight: 700, marginBottom: 8 }}>{needManual ? L('result.question') : L('result.auto')}</div>
+                {needManual && (
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <Btn onClick={() => applyResult('win')} style={{ flex: 1, padding: 10, borderRadius: 8, background: C.green, fontWeight: 800 }}>WIN</Btn>
+                    <Btn onClick={() => applyResult('loss')} style={{ flex: 1, padding: 10, borderRadius: 8, background: C.red, color: '#fff', fontWeight: 800 }}>LOSS</Btn>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ── মার্কেট ও বাটন ── */}
+            <select value={market.td} onChange={(e) => setMarket(allMarkets.find((m) => m.td === e.target.value) || allMarkets[0])}
               style={{ padding: '11px 12px', borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 12 }}>
-              {['Major', 'Cross', 'Exotic'].map(cat => (
-                <optgroup key={cat} label={cat}>
-                  {forexMarkets.filter(m => m.cat === cat).map(m => (
-                    <option key={m.td} value={m.td}>{m.name}</option>
-                  ))}
+              {cats.map((cat) => (
+                <optgroup key={cat} label={L(`cat.${cat}`)}>
+                  {allMarkets.filter((m) => m.cat === cat).map((m) => <option key={m.td} value={m.td}>{m.name}</option>)}
                 </optgroup>
               ))}
             </select>
 
-            {/* ── ACTION BUTTONS ── */}
             <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                onClick={generateSignal}
-                disabled={scanning || !apiKey}
-                style={{
-                  flex: 2, padding: '14px', borderRadius: 8, fontWeight: 800, fontSize: 13,
-                  border: 'none', cursor: scanning || !apiKey ? 'not-allowed' : 'pointer',
-                  background: scanning ? C.panel : C.green,
-                  color: scanning ? C.muted : '#000',
-                  opacity: !apiKey ? 0.5 : 1,
-                  transition: '0.2s',
-                }}>
-                {scanning ? '⟳ স্ক্যান হচ্ছে...' : '🔍 সিগনাল জেনারেট'}
-              </button>
-              <button onClick={() => setShowSettings(s => !s)} style={{
-                flex: 1, padding: '14px', borderRadius: 8, background: C.panel,
-                color: C.blue, fontWeight: 700, fontSize: 12,
-                border: `1px solid ${C.border}`, cursor: 'pointer',
-              }}>⚙️</button>
+              <Btn onClick={generate} disabled={scanning || !tdKey} style={{ flex: 2, padding: 14, borderRadius: 8, fontWeight: 800, fontSize: 13, background: scanning ? C.panel : C.green, color: scanning ? C.muted : '#000', opacity: tdKey ? 1 : 0.5 }}>
+                {scanning ? L('sig.scanning') : L('sig.generate')}
+              </Btn>
+              <Btn onClick={() => setShowSettings((s) => !s)} style={{ flex: 1, padding: 14, borderRadius: 8, background: C.panel, color: C.blue, fontWeight: 700, fontSize: 13, border: `1px solid ${C.border}` }}>⚙️</Btn>
             </div>
-
-            {/* ── SETTINGS PANEL ── */}
-            {showSettings && (
-              <div style={{ background: C.card, borderRadius: 12, padding: 14, border: `1px solid ${C.border}` }}>
-                <div style={{ fontSize: 10, color: C.muted, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', marginBottom: 10 }}>
-                  🔑 Twelve Data API Key
-                </div>
-
-                {apiKey ? (
-                  <div style={{ marginBottom: 12 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                      <span style={{ color: C.green, fontSize: 12, fontWeight: 700 }}>
-                        ✅ Key saved (...{apiKey.slice(-6)})
-                      </span>
-                      <button onClick={handleDeleteKey} style={{
-                        padding: '4px 10px', borderRadius: 6, background: 'transparent',
-                        border: `1px solid ${C.red}`, color: C.red, fontSize: 10, cursor: 'pointer',
-                      }}>🗑️ Delete</button>
-                    </div>
-
-                    <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>
-                      স্ট্যাটাস: {keyChecking ? '⏳ চেক হচ্ছে...' : keyValid === true ? '🟢 Valid' : keyValid === false ? '🔴 Invalid / Expired' : '⚪ যাচাই করা হয়নি'}
-                    </div>
-                    {daysUsingKey !== null && (
-                      <div style={{ fontSize: 11, color: C.muted, marginBottom: 8 }}>
-                        📅 এই key দিয়ে ব্যবহার করছেন: <b style={{ color: C.text }}>{daysUsingKey} দিন</b>
-                      </div>
-                    )}
-                    <button onClick={() => checkKeyStatus(apiKey)} style={{
-                      padding: '6px 12px', borderRadius: 6, background: C.panel,
-                      border: `1px solid ${C.border}`, color: C.blue, fontSize: 10, cursor: 'pointer',
-                    }}>🔄 আবার যাচাই করুন</button>
-                  </div>
-                ) : (
-                  <div style={{ color: C.muted, fontSize: 11, marginBottom: 10 }}>কোনো key সেভ করা নেই</div>
-                )}
-
-                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
-                  <input type="text" placeholder="Enter Twelve Data API key..." value={keyInput}
-                    onChange={e => setKeyInput(e.target.value)}
-                    style={{ flex: 1, padding: '10px 12px', borderRadius: 8, background: '#0d1117', color: C.text, border: `1px solid ${C.border}`, fontSize: 12, outline: 'none' }} />
-                  <button onClick={handleSaveKey} style={{
-                    padding: '0 16px', borderRadius: 8, background: C.gold,
-                    color: '#000', fontWeight: 800, fontSize: 12, border: 'none', cursor: 'pointer',
-                  }}>💾 Save</button>
-                </div>
-
-                <div style={{ fontSize: 10, color: '#555', lineHeight: 1.6, marginBottom: 12 }}>
-                  ফ্রি key পাবেন <a href="https://twelvedata.com" target="_blank" rel="noreferrer" style={{ color: C.blue }}>twelvedata.com</a>-এ।
-                  ফ্রি প্ল্যান: দৈনিক ৮০০ কল, মিনিটে ৮টা। আপনার key শুধু এই ডিভাইসে সেভ থাকে — আমাদের সার্ভারে পাঠানো হয় না।
-                </div>
-
-                <div style={{ background: '#0d1117', borderRadius: 10, padding: '12px 14px', border: `1px solid ${C.border}`, marginBottom: 14 }}>
-                  <div style={{ fontSize: 10, color: '#666', marginBottom: 6 }}>📊 Daily API Usage</div>
-                  <div style={{ fontSize: 16, fontWeight: 800, color: usagePct >= 90 ? C.red : C.green, marginBottom: 6 }}>
-                    {usage.count} / {planLimit}
-                  </div>
-                  <div style={{ height: 5, borderRadius: 3, background: C.panel, overflow: 'hidden' }}>
-                    <div style={{ width: `${usagePct}%`, height: '100%', background: usagePct >= 90 ? C.red : C.gold, transition: 'width 0.3s' }} />
-                  </div>
-                  <div style={{ fontSize: 9, color: '#555', marginTop: 4 }}>Resets at local midnight</div>
-                </div>
-
-                {/* ── Gemini API Key ── */}
-                <div style={{ fontSize: 10, color: C.muted, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', marginBottom: 10 }}>
-                  🔮 Gemini API Key (AI যাচাইয়ের জন্য)
-                </div>
-
-                {geminiKey ? (
-                  <div style={{ marginBottom: 12 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                      <span style={{ color: C.green, fontSize: 12, fontWeight: 700 }}>
-                        ✅ Key saved (...{geminiKey.slice(-6)})
-                      </span>
-                      <button onClick={handleDeleteGeminiKey} style={{
-                        padding: '4px 10px', borderRadius: 6, background: 'transparent',
-                        border: `1px solid ${C.red}`, color: C.red, fontSize: 10, cursor: 'pointer',
-                      }}>🗑️ Delete</button>
-                    </div>
-                  </div>
-                ) : (
-                  <div style={{ color: C.muted, fontSize: 11, marginBottom: 10 }}>
-                    কোনো key সেভ করা নেই — শুধু ইন্ডিকেটর ইঞ্জিনের সিগনাল আসবে
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
-                  <input type="text" placeholder="Enter Gemini API key..." value={geminiKeyInput}
-                    onChange={e => setGeminiKeyInput(e.target.value)}
-                    style={{ flex: 1, padding: '10px 12px', borderRadius: 8, background: '#0d1117', color: C.text, border: `1px solid ${C.border}`, fontSize: 12, outline: 'none' }} />
-                  <button onClick={handleSaveGeminiKey} style={{
-                    padding: '0 16px', borderRadius: 8, background: C.gold,
-                    color: '#000', fontWeight: 800, fontSize: 12, border: 'none', cursor: 'pointer',
-                  }}>💾 Save</button>
-                </div>
-
-                <div style={{ fontSize: 10, color: '#555', lineHeight: 1.6 }}>
-                  ফ্রি key পাবেন <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" style={{ color: C.blue }}>aistudio.google.com</a>-এ।
-                  আপনার key শুধু এই ডিভাইসে সেভ থাকে — আমাদের সার্ভারে পাঠানো হয় না।
-                </div>
-              </div>
-            )}
           </>
         )}
 
-        {/* ── SOCIAL FOOTER ── */}
-        <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-          <button onClick={() => window.open(CHANNEL_LINK, '_blank')} style={socialBtnStyle}>📢 চ্যানেল</button>
-          <button onClick={() => window.open(GROUP_LINK, '_blank')} style={socialBtnStyle}>👥 গ্রুপ</button>
-          <button onClick={() => window.open(CHAT_LINK, '_blank')} style={socialBtnStyle}>💬 চ্যাট</button>
+        {/* ── সেটিংস ── */}
+        {showSettings && (
+          <div style={{ background: C.card, borderRadius: 12, padding: 14, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontSize: 13, fontWeight: 800, color: C.gold }}>{L('set.title')}</div>
+
+            <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700 }}>{L('set.language')}</div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {LANGS.map((x) => (
+                <Btn key={x.code} onClick={() => setLang(x.code)} style={{ flex: 1, padding: 9, borderRadius: 8, fontWeight: 800, fontSize: 12, background: lang === x.code ? `${C.gold}22` : C.panel, color: lang === x.code ? C.gold : C.muted, border: lang === x.code ? `2px solid ${C.gold}` : `1px solid ${C.border}` }}>{x.label}</Btn>
+              ))}
+            </div>
+
+            <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginTop: 4 }}>{L('set.gemini.title')}</div>
+            <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.gemini.hint')}</div>
+            {draftG.map((v, i) => (
+              <div key={i} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input type="password" value={v} autoComplete="off" onChange={(e) => setDraftG((d) => d.map((x, j) => (j === i ? e.target.value : x)))}
+                  placeholder={L('set.gemini.placeholder', { n: i + 1 })}
+                  style={{ flex: 1, minWidth: 0, padding: '10px 10px', borderRadius: 8, background: '#0d1117', color: C.text, border: `1px solid ${C.border}`, fontSize: 12, outline: 'none' }} />
+                <Btn onClick={() => testG(i)} disabled={!v.trim()} style={{ padding: '9px 10px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.test')}</Btn>
+                <span style={{ fontSize: 13, width: 18, textAlign: 'center' }}>{gTest[i]?.busy ? '⏳' : gTest[i] ? (gTest[i].ok ? '🟢' : '🔴') : ''}</span>
+              </div>
+            ))}
+            <div style={{ fontSize: 10.5, color: gKeys.length ? C.green : C.muted }}>{gKeys.length ? L('set.gemini.count', { n: gKeys.length }) : L('set.gemini.none')}</div>
+            {Object.values(gTest).some((x) => x && x.ok === false) && <div style={{ fontSize: 10.5, color: C.red }}>{L('set.gemini.bad', { s: Object.values(gTest).find((x) => x && x.ok === false)?.status })}</div>}
+
+            <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginTop: 6 }}>{L('set.td.title')}</div>
+            {tdKey && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ color: C.green, fontSize: 12, fontWeight: 700 }}>{L('set.td.saved', { k: tdKey.slice(-5) })}</span>
+                <Btn onClick={delTd} style={{ padding: '4px 10px', borderRadius: 6, background: 'transparent', border: `1px solid ${C.red}`, color: C.red, fontSize: 10 }}>{L('common.delete')}</Btn>
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input type="password" value={draftTd} autoComplete="off" onChange={(e) => setDraftTd(e.target.value)} placeholder={L('set.td.placeholder')}
+                style={{ flex: 1, minWidth: 0, padding: '10px', borderRadius: 8, background: '#0d1117', color: C.text, border: `1px solid ${C.border}`, fontSize: 12, outline: 'none' }} />
+              <Btn onClick={testTd} disabled={!draftTd.trim() && !tdKey} style={{ padding: '9px 10px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.test')}</Btn>
+            </div>
+            {tdTest && !tdTest.busy && (
+              <div style={{ fontSize: 11, color: tdTest.ok ? C.green : C.red }}>
+                {tdTest.ok ? L('set.td.valid') : tErr(lang, tdTest.error)}
+                {tdTest.ok && tdTest.minuteLimit != null && <div style={{ color: C.muted }}>{L('set.td.usage', { u: tdTest.minuteUsage ?? 0, l: tdTest.minuteLimit })}</div>}
+                {tdTest.ok && tdTest.dailyLimit != null && <div style={{ color: C.muted }}>{L('set.td.daily', { u: tdTest.dailyUsage ?? 0, l: tdTest.dailyLimit })}</div>}
+              </div>
+            )}
+            {tdTest?.busy && <div style={{ fontSize: 11, color: C.muted }}>⏳</div>}
+            <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.td.hint')}</div>
+
+            <Btn onClick={saveKeys} style={{ padding: 12, borderRadius: 8, background: C.gold, color: '#000', fontWeight: 800, fontSize: 13 }}>{savedMsg ? L('set.saved') : L('common.save')}</Btn>
+            <div style={{ fontSize: 10.5, color: C.muted }}>{L('set.privacy')}</div>
+
+            <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4 }}>
+              <div style={{ fontSize: 11, color: C.gold, fontWeight: 800, marginBottom: 6 }}>{L('bt.title')}</div>
+              <Btn onClick={runBacktest} disabled={!tdKey || bt?.busy} style={{ width: '100%', padding: 11, borderRadius: 8, background: C.panel, color: C.blue, fontWeight: 800, fontSize: 12, border: `1px solid ${C.border}` }}>
+                {bt?.busy ? L('bt.running') : `${L('bt.run')} · ${market.name}`}
+              </Btn>
+              {bt && !bt.busy && (
+                <div style={{ fontSize: 11.5, marginTop: 8, color: bt.err ? C.red : C.text, lineHeight: 1.6 }}>
+                  {bt.err ? tErr(lang, bt.err)
+                    : L('bt.result', { scans: bt.scans, signals: bt.signals, w: bt.wins, l: bt.losses, r: bt.winRate === null ? L('bt.na') : `${(bt.winRate * 100).toFixed(1)}%` })}
+                </div>
+              )}
+              <div style={{ fontSize: 10, color: C.muted, marginTop: 6, lineHeight: 1.6 }}>{L('bt.note')}</div>
+            </div>
+          </div>
+        )}
+
+        {/* ── সোশ্যাল ── */}
+        <div style={{ display: 'flex', gap: 6 }}>
+          {links.channel && <Btn onClick={() => openLink(links.channel)} style={socialBtn}>{L('soc.channel')}</Btn>}
+          {links.group && <Btn onClick={() => openLink(links.group)} style={socialBtn}>{L('soc.group')}</Btn>}
+          {links.chat && <Btn onClick={() => openLink(links.chat)} style={socialBtn}>{L('soc.chat')}</Btn>}
         </div>
       </div>
 
-      {showPaymentModal && (
-        <PaymentPage
-          tgUser={tgUser}
-          status={authStatus}
-          onClose={() => setShowPaymentModal(false)}
-        />
-      )}
-
-      {showRules && <RulesPage onClose={() => setShowRules(false)} />}
-
+      {showPay && <PaymentPage lang={lang} config={config} me={me} onClose={() => setShowPay(false)} onSubmitted={() => loadMe()} />}
+      {showRules && <RulesPage lang={lang} onClose={() => setShowRules(false)} />}
     </div>
   )
-      }
+}
+
+const socialBtn = { flex: 1, padding: '9px 4px', borderRadius: 8, background: '#1a2744', color: '#60a5fa', fontWeight: 700, fontSize: 10.5, border: '1px solid #60a5fa33' }
