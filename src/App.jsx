@@ -220,6 +220,17 @@ export default function App() {
       const res = runSignalEngine(closed)
       setSig(res)
       setTookMs(Date.now() - t0)
+
+      // Gemini ghost candle — সিগনাল থাকুক বা না থাকুক সবসময় ব্যাকগ্রাউন্ডে (সিগনাল আটকায় না)
+      setGhostBusy(true)
+      predictNextCandles(loadGeminiKeys(), market.name, closed, res, { lang })
+        .then((p) => {
+          setGhost(p)
+          if (p.ok && p.agrees === false) haptic('warning')
+        })
+        .catch(() => {})
+        .finally(() => setGhostBusy(false))
+
       if (!res.direction) { setStatus({ k: 'st.noSignal', extra: res.reason ? L(`why.${res.reason}`) : '' }); return }
 
       // দেরি-চেক: এন্ট্রি ক্যান্ডেল শুরুর অনেক পরে হলে ট্রেড নয়, কোটাও কাটবে না
@@ -241,16 +252,6 @@ export default function App() {
       const base = baseTrade(b.dayStart)
       const amount = b.level === 1 ? base : recoveryTrade(base, b.level)
       setTrade({ symbol: market.td, name: market.name, dir: res.direction, entryTime: res.entryTime, amount, level: b.level })
-
-      // Gemini ghost — ব্যাকগ্রাউন্ডে (সিগনাল আটকায় না)
-      setGhostBusy(true)
-      predictNextCandles(loadGeminiKeys(), market.name, closed, res, { lang })
-        .then((p) => {
-          setGhost(p)
-          if (p.ok && p.agrees === false) haptic('warning')
-        })
-        .catch(() => {})
-        .finally(() => setGhostBusy(false))
     } finally {
       busyRef.current = false
       setScanning(false)
@@ -367,7 +368,17 @@ export default function App() {
         <Btn onClick={() => { if (window.confirm(L('score.resetConfirm'))) setBank((b) => ({ ...freshBank(b.balance), level: 1 })) }} style={{ padding: '0 10px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.muted, fontSize: 13 }}>↺</Btn>
       </div>
 
-      {/* ── চার্ট ── */}
+      {/* ── TradingView লাইভ চার্ট (আসল ক্যান্ডেল) ── */}
+      <div style={{ height: '34vh', minHeight: 230, background: '#0d1117', marginTop: 10 }}>
+        <iframe
+          key={market.td}
+          src={`https://s.tradingview.com/widgetembed/?symbol=${market.tv}&interval=1&theme=dark&hide_top_toolbar=1&save_image=0`}
+          width="100%" height="100%" style={{ border: 'none', display: 'block' }}
+          title="chart"
+        />
+      </div>
+
+      {/* ── Ghost + FRVP চার্ট ── */}
       <div style={{ padding: '10px 12px 0' }}>
         <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${C.border}` }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 6 }}>
