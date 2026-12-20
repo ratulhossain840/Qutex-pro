@@ -1,393 +1,193 @@
-import { useState } from 'react'
-import { db } from './firebase'
-import { doc, setDoc, serverTimestamp } from 'firebase/firestore'
+// FILE: PaymentPage.jsx
+// PATH: src/PaymentPage.jsx
+//
+// পেমেন্ট: bKash / Nagad / USDT (BEP20) — নম্বর, ঠিকানা ও দাম সবই সার্ভারের /api/config থেকে
+// (Render env), কোডে কিছু হার্ডকোড নেই। জমা দিলে ব্যাকএন্ড অ্যাডমিনকে বটে জানায়;
+// অনুমোদনের পর ইউজার বটে নোটিফিকেশন পায়।
+// ফিক্স: আগে সাবমিট ব্যর্থ হলেও ইউজার সফল দেখত — এখন প্রতিটি রেসপন্স যাচাই হয়।
 
-// ── আপনার তথ্য ────────────────────────────────────────────────
-const BKASH_NUMBER    = '01725218874'
-const NAGAD_NUMBER    = '01725218874'
-const CHANNEL_LINK    = 'https://t.me/ratulhossain4241'
-const GROUP_LINK      = 'https://t.me/ratulhossain424'
-const CHAT_LINK       = 'https://t.me/ratulhossain56'
-const FULL_PRICE      = 1500
-const PROMO_PRICE     = 1000
-const PROMO_CODE      = 'RTX4241'
-const BACKEND_URL     = 'https://qx-mashaallha.onrender.com'  // Deploy পরে এটি ঠিক থাকবে
+import { useEffect, useMemo, useState } from 'react'
+import { t, tErr, fmt } from './i18n'
+import { checkPromo, submitPayment, haptic } from './api'
 
-// ── Colors ─────────────────────────────────────────────────────
 const C = {
-  bg: '#0b0e11', card: '#141820', panel: '#1a1f2e',
-  border: '#2b3139', text: '#e0e0e0', muted: '#666',
-  green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f',
-  blue: '#60a5fa', pink: '#e2136e', orange: '#f7941d',
+  bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
+  text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
 
-export default function PaymentPage({ tgUser, status, onClose }) {
-  const [method, setMethod]             = useState('')
-  const [senderNumber, setSenderNumber] = useState('')
-  const [txId, setTxId]                 = useState('')
-  const [promoInput, setPromoInput]     = useState('')
-  const [promoApplied, setPromoApplied] = useState(false)
-  const [loading, setLoading]           = useState(false)
-  const [done, setDone]                 = useState(false)
-  const [error, setError]               = useState('')
-  const [copied, setCopied]             = useState('')
+const input = {
+  width: '100%', padding: '11px 12px', borderRadius: 8, background: '#0d1117', color: C.text,
+  border: `1px solid ${C.border}`, fontSize: 13, outline: 'none',
+}
 
-  // Amount is NEVER user-editable — it's derived purely from promo state
-  const amount = promoApplied ? PROMO_PRICE : FULL_PRICE
+export default function PaymentPage({ lang = 'bn', config, me, onClose, onSubmitted }) {
+  const methods = useMemo(() => (config?.methods || []).filter((m) => ['bkash', 'nagad', 'usdt'].includes(m)), [config])
+  const [method, setMethod] = useState(methods[0] || '')
+  const [sender, setSender] = useState('')
+  const [txId, setTxId] = useState('')
+  const [promo, setPromo] = useState('')
+  const [promoState, setPromoState] = useState(null) // null | {valid, priceBdt, priceUsdt}
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState(null) // {type:'ok'|'err', text}
+  const [copied, setCopied] = useState('')
 
-  const copyNum = (num, label) => {
-    navigator.clipboard.writeText(num).catch(() => {})
-    setCopied(label)
-    setTimeout(() => setCopied(''), 2000)
-  }
+  useEffect(() => { if (!method && methods[0]) setMethod(methods[0]) }, [methods, method])
 
-  const applyPromo = () => {
-    if (!promoInput.trim()) return
-    if (promoInput.trim().toUpperCase() === PROMO_CODE) {
-      setPromoApplied(true)
-      setError('')
-    } else {
-      setPromoApplied(false)
-      setError('❌ ভুল প্রমো কোড')
-    }
-  }
+  const isUsdt = method === 'usdt'
+  const price = isUsdt
+    ? (promoState?.valid ? promoState.priceUsdt : config?.priceUsdt)
+    : (promoState?.valid ? promoState.priceBdt : config?.priceBdt)
+  const oldPrice = isUsdt ? config?.priceUsdt : config?.priceBdt
+  const dest = method === 'bkash' ? config?.bkash : method === 'nagad' ? config?.nagad : config?.usdtAddress
+  const pending = me?.pendingPayment || me?.status === 'pending'
 
-  const removePromo = () => {
-    setPromoApplied(false)
-    setPromoInput('')
-    setError('')
-  }
-
-  const handleSubmit = async () => {
-    if (!method)               return setError('পেমেন্ট মেথড সিলেক্ট করুন')
-    if (!senderNumber.trim())  return setError('যে নম্বর থেকে টাকা পাঠিয়েছেন সেটি লিখুন')
-    if (!txId.trim())          return setError('ট্রানজেকশন আইডি লিখুন')
-
-    setLoading(true)
-    setError('')
-
+  const copy = async (text, k) => {
     try {
-      const name = tgUser.first_name + (tgUser.last_name ? ' ' + tgUser.last_name : '')
-      const data = {
-        userId:        String(tgUser.id),
-        name,
-        username:      tgUser.username || '',
-        method,
-        senderNumber:  senderNumber.trim(),
-        amount,
-        txId:          txId.trim(),
-        promoCode:     promoApplied ? PROMO_CODE : '',
-        status:        'pending',
-        createdAt:     serverTimestamp(),
-      }
+      await navigator.clipboard.writeText(text)
+      setCopied(k)
+      haptic('light')
+      setTimeout(() => setCopied(''), 1500)
+    } catch { /* ignore */ }
+  }
 
-      // Firestore-এ save করো
-      await setDoc(doc(db, 'payments', txId.trim()), data)
+  const applyPromo = async () => {
+    if (!promo.trim()) return
+    const r = await checkPromo(promo.trim())
+    if (!r.ok) { setMsg({ type: 'err', text: tErr(lang, r.error) }); return }
+    setPromoState(r)
+    setMsg(r.valid ? { type: 'ok', text: t(lang, 'pay.promoOk') } : { type: 'err', text: t(lang, 'pay.promoBad') })
+  }
 
-      // Backend-এ Telegram notification পাঠাও
-      await fetch(`${BACKEND_URL}/api/notify-payment`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      })
-
-      setDone(true)
-    } catch (e) {
-      console.error(e)
-      setError('সাবমিট হয়নি। ইন্টারনেট চেক করুন।')
-    } finally {
-      setLoading(false)
+  const submit = async () => {
+    if (busy) return
+    setMsg(null)
+    setBusy(true)
+    const r = await submitPayment({
+      method, senderNumber: sender.trim(), txId: txId.trim(),
+      promoCode: promoState?.valid ? promo.trim() : '',
+    })
+    setBusy(false)
+    if (r.ok) {
+      haptic('success')
+      if (r.duplicate) setMsg({ type: 'ok', text: t(lang, 'pay.pendingInfo') })
+      else setMsg({ type: 'ok', text: t(lang, isUsdt ? 'pay.successUsdt' : 'pay.success') })
+      setTxId('')
+      onSubmitted?.()
+      return
     }
+    haptic('error')
+    const key = `pay.${r.error}`
+    const text = ['already_pending', 'txid_used', 'invalid_txid', 'invalid_sender', 'invalid_method'].includes(r.error)
+      ? t(lang, key)
+      : tErr(lang, r.error)
+    setMsg({ type: 'err', text })
   }
 
-  const CloseBtn = onClose ? (
-    <button onClick={onClose} style={{
-      position: 'absolute', top: 12, right: 12, zIndex: 5,
-      background: C.panel, border: `1px solid ${C.border}`, color: C.muted,
-      borderRadius: 8, padding: '6px 12px', fontSize: 13, cursor: 'pointer',
-    }}>✕ বন্ধ</button>
-  ) : null
+  const canSubmit = !busy && !!txId.trim() && (isUsdt || !!sender.trim())
 
-  // ── Pending screen ────────────────────────────────────────────
-  if (done || status === 'pending') {
-    return (
-      <div style={{ position: 'fixed', inset: 0, background: C.bg, zIndex: 998, overflowY: 'auto' }}>
-        {CloseBtn}
-        <div style={s.notifBar}>
-          📢 প্রিমিয়াম আনলিমিটেড সিগনাল — মাত্র <strong>৳{FULL_PRICE}</strong>
-        </div>
-        <div style={{ padding: 16 }}>
-          <div style={{ ...s.card, textAlign: 'center', padding: '40px 20px' }}>
-            <div style={{ fontSize: 50, marginBottom: 12 }}>⏳</div>
-            <div style={{ color: C.gold, fontWeight: 800, fontSize: 18, marginBottom: 8 }}>
-              পেমেন্ট রিভিউতে আছে
-            </div>
-            <div style={{ color: C.muted, fontSize: 13, lineHeight: 1.7 }}>
-              আপনার পেমেন্ট যাচাই হলে প্রিমিয়াম অ্যাক্টিভ হবে।{'\n'}
-              সাধারণত ১–৩ ঘণ্টার মধ্যে কনফার্ম হয়। এই সময় আপনি ফ্রি টায়ারেই অ্যাপ ব্যবহার চালিয়ে যেতে পারবেন।
-            </div>
-            <SocialFooter />
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  // ── Rejected screen (shows the form again) ─────────────────────
-  if (status === 'rejected') {
-    return (
-      <div style={{ position: 'fixed', inset: 0, background: C.bg, zIndex: 998, overflowY: 'auto' }}>
-        {CloseBtn}
-        <div style={s.notifBar}>
-          📢 প্রিমিয়াম আনলিমিটেড সিগনাল — মাত্র <strong>৳{FULL_PRICE}</strong>
-        </div>
-        <div style={{ padding: 16 }}>
-          <div style={{ ...s.card, textAlign: 'center', padding: '30px 16px', marginBottom: 12, border: `1px solid ${C.red}44` }}>
-            <div style={{ fontSize: 40, marginBottom: 10 }}>❌</div>
-            <div style={{ color: C.red, fontWeight: 800, fontSize: 16, marginBottom: 6 }}>পেমেন্ট রিজেক্ট হয়েছে</div>
-            <div style={{ color: C.muted, fontSize: 12 }}>সঠিক তথ্য দিয়ে আবার পেমেন্ট করুন।</div>
-          </div>
-
-          <PromoBox promoInput={promoInput} setPromoInput={setPromoInput} promoApplied={promoApplied}
-            applyPromo={applyPromo} removePromo={removePromo} amount={amount} />
-
-          <PaymentNumbers copied={copied} copyNum={copyNum} amount={amount} promoApplied={promoApplied} />
-
-          <PaymentForm
-            method={method} setMethod={setMethod}
-            senderNumber={senderNumber} setSenderNumber={setSenderNumber}
-            txId={txId} setTxId={setTxId} amount={amount}
-            loading={loading} error={error} handleSubmit={handleSubmit}
-          />
-          <SocialFooter />
-        </div>
-      </div>
-    )
-  }
-
-  // ── Main upgrade / payment page ────────────────────────────────
   return (
-    <div style={{ position: 'fixed', inset: 0, background: C.bg, zIndex: 998, overflowY: 'auto', paddingBottom: 30 }}>
-      {CloseBtn}
-      <div style={s.notifBar}>
-        📢 প্রিমিয়াম আনলিমিটেড সিগনাল — মাত্র <strong>৳{FULL_PRICE}</strong>
-      </div>
-      <div style={{ padding: '12px 16px' }}>
+    <div style={{
+      position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, height: '100dvh', background: 'rgba(0,0,0,0.88)',
+      zIndex: 1000, overflowY: 'auto', WebkitOverflowScrolling: 'touch',
+    }}>
+      <div style={{ maxWidth: 460, margin: '0 auto', padding: '14px 12px 40px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+          <div style={{ fontSize: 16, fontWeight: 900, color: C.gold }}>{t(lang, 'pay.title')}</div>
+          <button onClick={onClose} style={{ background: C.panel, border: `1px solid ${C.border}`, color: C.muted, borderRadius: 8, padding: '6px 12px', fontSize: 12, cursor: 'pointer' }}>
+            {t(lang, 'common.close')}
+          </button>
+        </div>
 
-        {/* Header card */}
-        <div style={{ ...s.card, textAlign: 'center', padding: '20px 16px', marginBottom: 12 }}>
-          <div style={{ fontSize: 40, marginBottom: 6 }}>💎</div>
-          <div style={{ fontSize: 20, fontWeight: 900, color: C.text, letterSpacing: '0.03em' }}>
-            প্রিমিয়ামে আপগ্রেড করুন
-          </div>
-          <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>আনলিমিটেড সিগনাল — ৩০ দিন</div>
-          {tgUser?.id > 0 && (
-            <div style={{ marginTop: 10, background: '#0d1117', borderRadius: 8, padding: '8px 12px', fontSize: 12, color: '#9ba3af' }}>
-              👤 {tgUser.first_name} {tgUser.last_name || ''}
-              {tgUser.username && <span style={{ color: C.blue }}> @{tgUser.username}</span>}
+        <div style={{ background: C.card, border: `1px solid ${C.gold}44`, borderRadius: 14, padding: 16, textAlign: 'center', marginBottom: 12 }}>
+          <div style={{ fontSize: 12, color: C.muted }}>{t(lang, 'pay.plan', { n: config?.subDays ?? 30 })}</div>
+          {methods.length > 0 && (
+            <div style={{ marginTop: 6 }}>
+              {promoState?.valid && oldPrice !== price && (
+                <span style={{ color: C.muted, textDecoration: 'line-through', marginRight: 8, fontSize: 14 }}>
+                  {isUsdt ? '' : '৳'}{fmt(oldPrice, isUsdt ? 2 : 0)}
+                </span>
+              )}
+              <span style={{ fontSize: 28, fontWeight: 900, color: C.green }}>
+                {isUsdt ? '' : '৳'}{fmt(price || 0, isUsdt ? 2 : 0)}{isUsdt ? ' USDT' : ''}
+              </span>
             </div>
           )}
+          <div style={{ fontSize: 10.5, color: C.muted, marginTop: 6 }}>{t(lang, 'pay.renewNote')}</div>
         </div>
 
-        {/* Free vs Premium quick compare */}
-        <div style={{ ...s.card, marginBottom: 12, display: 'flex', gap: 8 }}>
-          <div style={{ flex: 1, textAlign: 'center' }}>
-            <div style={{ fontSize: 10, color: C.muted, marginBottom: 4 }}>🆓 ফ্রি</div>
-            <div style={{ fontSize: 12, color: C.text }}>দৈনিক ৩টা সিগনাল</div>
+        {pending && (
+          <div style={{ background: '#1a1200', border: `1px solid ${C.gold}55`, color: C.gold, borderRadius: 10, padding: 10, fontSize: 12, textAlign: 'center', marginBottom: 12 }}>
+            {t(lang, 'pay.pendingInfo')}
           </div>
-          <div style={{ width: 1, background: C.border }} />
-          <div style={{ flex: 1, textAlign: 'center' }}>
-            <div style={{ fontSize: 10, color: C.gold, marginBottom: 4 }}>💎 প্রিমিয়াম</div>
-            <div style={{ fontSize: 12, color: C.text }}>আনলিমিটেড সিগনাল</div>
+        )}
+
+        {methods.length === 0 ? (
+          <div style={{ background: C.card, borderRadius: 12, padding: 16, color: C.red, textAlign: 'center', fontSize: 13 }}>
+            {config ? t(lang, 'pay.noMethods') : tErr(lang, 'network')}
           </div>
-        </div>
-
-        <PromoBox promoInput={promoInput} setPromoInput={setPromoInput} promoApplied={promoApplied}
-          applyPromo={applyPromo} removePromo={removePromo} amount={amount} />
-
-        <PaymentNumbers copied={copied} copyNum={copyNum} amount={amount} promoApplied={promoApplied} />
-
-        <PaymentForm
-          method={method} setMethod={setMethod}
-          senderNumber={senderNumber} setSenderNumber={setSenderNumber}
-          txId={txId} setTxId={setTxId} amount={amount}
-          loading={loading} error={error} handleSubmit={handleSubmit}
-        />
-
-        <SocialFooter />
-      </div>
-    </div>
-  )
-}
-
-// ── Promo code box ────────────────────────────────────────────
-function PromoBox({ promoInput, setPromoInput, promoApplied, applyPromo, removePromo, amount }) {
-  return (
-    <div style={{ ...s.card, marginBottom: 12 }}>
-      <div style={s.sectionLabel}>প্রমো কোড আছে?</div>
-      <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-        <input type="text" placeholder="প্রমো কোড লিখুন" value={promoInput}
-          onChange={e => setPromoInput(e.target.value)}
-          disabled={promoApplied}
-          style={{ ...s.input, opacity: promoApplied ? 0.6 : 1 }} />
-        {promoApplied ? (
-          <button onClick={removePromo} style={{
-            padding: '0 16px', borderRadius: 8, background: 'transparent',
-            border: `1px solid ${C.red}`, color: C.red, fontWeight: 700, fontSize: 12, cursor: 'pointer', whiteSpace: 'nowrap',
-          }}>মুছুন</button>
         ) : (
-          <button onClick={applyPromo} style={{
-            padding: '0 16px', borderRadius: 8, background: C.gold,
-            color: '#000', fontWeight: 800, fontSize: 12, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap',
-          }}>প্রয়োগ করুন</button>
+          <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 14, padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div>
+              <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginBottom: 6 }}>{t(lang, 'pay.method')}</div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {methods.map((m) => (
+                  <button key={m} onClick={() => { setMethod(m); setMsg(null) }} style={{
+                    flex: 1, padding: '10px 4px', borderRadius: 8, fontSize: 12, fontWeight: 800, cursor: 'pointer',
+                    background: method === m ? `${C.gold}22` : C.panel, color: method === m ? C.gold : C.muted,
+                    border: method === m ? `2px solid ${C.gold}` : `1px solid ${C.border}`,
+                  }}>{t(lang, `pay.${m}`)}</button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ background: '#0d1117', borderRadius: 10, padding: 12, border: `1px dashed ${C.gold}55` }}>
+              <div style={{ fontSize: 11, color: C.muted, marginBottom: 6 }}>{t(lang, isUsdt ? 'pay.sendToAddr' : 'pay.sendTo')}</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <code style={{ flex: 1, fontSize: isUsdt ? 11 : 17, fontWeight: 800, color: C.text, wordBreak: 'break-all' }}>{dest}</code>
+                <button onClick={() => copy(dest, 'dest')} style={{ padding: '6px 10px', borderRadius: 6, background: C.panel, border: `1px solid ${C.border}`, color: C.blue, fontSize: 11, cursor: 'pointer', flexShrink: 0 }}>
+                  {copied === 'dest' ? t(lang, 'common.copied') : t(lang, 'common.copy')}
+                </button>
+              </div>
+              <div style={{ fontSize: 12, color: C.green, fontWeight: 800, marginTop: 8 }}>
+                {t(lang, 'pay.amount')}: {isUsdt ? '' : '৳'}{fmt(price || 0, isUsdt ? 2 : 0)}{isUsdt ? ' USDT' : ''}
+              </div>
+              {isUsdt && <div style={{ fontSize: 11, color: C.red, marginTop: 6, lineHeight: 1.5, fontWeight: 700 }}>{t(lang, 'pay.network')}</div>}
+            </div>
+
+            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.6 }}>{t(lang, 'pay.howto')}</div>
+
+            <input style={input} value={sender} onChange={(e) => setSender(e.target.value)} inputMode={isUsdt ? 'text' : 'tel'}
+              placeholder={t(lang, isUsdt ? 'pay.sender.usdt' : 'pay.sender.bd')} autoComplete="off" />
+            <input style={input} value={txId} onChange={(e) => setTxId(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false}
+              placeholder={t(lang, isUsdt ? 'pay.txid.usdt' : 'pay.txid.bd')} autoComplete="off" />
+
+            {config?.promoEnabled && (
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input style={{ ...input, flex: 1 }} value={promo} onChange={(e) => { setPromo(e.target.value); setPromoState(null) }}
+                  placeholder={t(lang, 'pay.promo')} autoCapitalize="characters" autoComplete="off" />
+                <button onClick={applyPromo} style={{ padding: '0 14px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.gold, fontWeight: 800, fontSize: 12, cursor: 'pointer' }}>
+                  {t(lang, 'pay.apply')}
+                </button>
+              </div>
+            )}
+
+            {msg && (
+              <div style={{
+                padding: 10, borderRadius: 8, fontSize: 12, lineHeight: 1.5, textAlign: 'center',
+                background: msg.type === 'ok' ? `${C.green}18` : `${C.red}18`,
+                color: msg.type === 'ok' ? C.green : C.red, border: `1px solid ${msg.type === 'ok' ? C.green : C.red}44`,
+              }}>{msg.text}</div>
+            )}
+
+            <button onClick={submit} disabled={!canSubmit} style={{
+              padding: 14, borderRadius: 10, border: 'none', fontWeight: 900, fontSize: 14,
+              background: canSubmit ? C.green : C.panel, color: canSubmit ? '#000' : C.muted, cursor: canSubmit ? 'pointer' : 'not-allowed',
+            }}>
+              {busy ? t(lang, 'pay.submitting') : t(lang, 'pay.submit')}
+            </button>
+          </div>
         )}
       </div>
-      {promoApplied && (
-        <div style={{ fontSize: 11, color: C.green }}>
-          🎉 প্রমো কোড প্রয়োগ হয়েছে! এখন পে করতে হবে ৳{amount}
-        </div>
-      )}
     </div>
   )
 }
-
-// ── Small footer: Channel / Group / Chat (used everywhere) ─────
-function SocialFooter() {
-  return (
-    <div style={{ display: 'flex', gap: 6, marginTop: 14 }}>
-      <button onClick={() => window.open(CHANNEL_LINK, '_blank')} style={s.socialBtn}>📢 চ্যানেল</button>
-      <button onClick={() => window.open(GROUP_LINK, '_blank')} style={s.socialBtn}>👥 গ্রুপ</button>
-      <button onClick={() => window.open(CHAT_LINK, '_blank')} style={s.socialBtn}>💬 চ্যাট</button>
-    </div>
-  )
-}
-
-// ── Payment numbers card ──────────────────────────────────────
-function PaymentNumbers({ copied, copyNum, amount, promoApplied }) {
-  return (
-    <div style={{ ...s.card, marginBottom: 12 }}>
-      <div style={s.sectionLabel}>পেমেন্ট নম্বর</div>
-      <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
-        <div style={{ ...s.numCard, borderColor: '#e2136e55' }} onClick={() => copyNum(BKASH_NUMBER, 'bkash')}>
-          <div style={{ color: C.pink, fontWeight: 800, fontSize: 12, marginBottom: 4 }}>🩷 বিকাশ</div>
-          <div style={{ fontSize: 15, fontWeight: 800, color: C.text, letterSpacing: '0.05em' }}>{BKASH_NUMBER}</div>
-          <div style={{ fontSize: 10, color: copied === 'bkash' ? C.green : C.muted, marginTop: 4 }}>
-            {copied === 'bkash' ? '✅ কপি হয়েছে!' : 'ট্যাপ করে কপি করুন'}
-          </div>
-        </div>
-        <div style={{ ...s.numCard, borderColor: '#f7941d55' }} onClick={() => copyNum(NAGAD_NUMBER, 'nagad')}>
-          <div style={{ color: C.orange, fontWeight: 800, fontSize: 12, marginBottom: 4 }}>🧡 নগদ</div>
-          <div style={{ fontSize: 15, fontWeight: 800, color: C.text, letterSpacing: '0.05em' }}>{NAGAD_NUMBER}</div>
-          <div style={{ fontSize: 10, color: copied === 'nagad' ? C.green : C.muted, marginTop: 4 }}>
-            {copied === 'nagad' ? '✅ কপি হয়েছে!' : 'ট্যাপ করে কপি করুন'}
-          </div>
-        </div>
-      </div>
-      <div style={{ textAlign: 'center', fontSize: 13, color: '#9ba3af' }}>
-        Send Money পাঠান: <strong style={{ color: C.gold }}>৳{amount}</strong>
-        {promoApplied && <span style={{ color: C.muted, textDecoration: 'line-through', marginLeft: 6, fontSize: 11 }}>৳{FULL_PRICE}</span>}
-      </div>
-    </div>
-  )
-}
-
-// ── Payment Form (method, sender number, txId, locked amount, submit) ─
-function PaymentForm({ method, setMethod, senderNumber, setSenderNumber, txId, setTxId, amount, loading, error, handleSubmit }) {
-  return (
-    <div style={{ ...s.card, marginBottom: 12 }}>
-      <div style={s.sectionLabel}>পেমেন্ট তথ্য দিন</div>
-
-      <div style={{ marginBottom: 12 }}>
-        <div style={s.fieldLabel}>মেথড সিলেক্ট করুন</div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {[{ key: 'বিকাশ', color: C.pink }, { key: 'নগদ', color: C.orange }].map(({ key, color }) => (
-            <button key={key} onClick={() => setMethod(key)} style={{
-              flex: 1, padding: '12px', borderRadius: 8, fontWeight: 700, fontSize: 13,
-              cursor: 'pointer', transition: '0.2s',
-              background: method === key ? color + '22' : C.panel,
-              color:      method === key ? color : C.muted,
-              border:     method === key ? `2px solid ${color}` : `2px solid ${C.border}`,
-            }}>{key}</button>
-          ))}
-        </div>
-      </div>
-
-      <div style={{ marginBottom: 12 }}>
-        <div style={s.fieldLabel}>যে নম্বর থেকে টাকা পাঠিয়েছেন</div>
-        <input type="tel" placeholder="যেমন: 017XXXXXXXX" value={senderNumber}
-          onChange={e => setSenderNumber(e.target.value)} style={s.input} />
-      </div>
-
-      <div style={{ marginBottom: 12 }}>
-        <div style={s.fieldLabel}>পরিমাণ (টাকা)</div>
-        <input type="text" value={`৳${amount}`} readOnly disabled
-          style={{ ...s.input, opacity: 0.6, cursor: 'not-allowed', fontWeight: 800, color: C.gold }} />
-        <div style={{ fontSize: 10, color: '#555', marginTop: 4 }}>
-          প্রমো কোড অনুযায়ী পরিমাণ স্বয়ংক্রিয়ভাবে ঠিক হয়ে গেছে — এডিট করা যাবে না।
-        </div>
-      </div>
-
-      <div style={{ marginBottom: 14 }}>
-        <div style={s.fieldLabel}>ট্রানজেকশন আইডি / TrxID</div>
-        <input type="text" placeholder="TrxID বা Ref নম্বর লিখুন" value={txId}
-          onChange={e => setTxId(e.target.value)} style={s.input} />
-      </div>
-
-      {error && (
-        <div style={{ background: '#f6465d11', border: '1px solid #f6465d44', borderRadius: 8, padding: '10px 12px', color: '#f6465d', fontSize: 12, marginBottom: 12 }}>
-          ⚠️ {error}
-        </div>
-      )}
-
-      <button onClick={handleSubmit} disabled={loading} style={{
-        width: '100%', padding: '14px', borderRadius: 10,
-        background: loading ? C.panel : C.gold, color: loading ? C.muted : '#000',
-        fontWeight: 800, fontSize: 14, border: 'none', cursor: loading ? 'not-allowed' : 'pointer',
-      }}>
-        {loading ? '⏳ সাবমিট হচ্ছে...' : '✅ পেমেন্ট সাবমিট করুন'}
-      </button>
-    </div>
-  )
-}
-
-// ── Styles ─────────────────────────────────────────────────────
-const s = {
-  notifBar: {
-    background: 'linear-gradient(90deg, #1a1200, #251a00)',
-    borderBottom: '1px solid #f3ba2f33',
-    color: '#f3ba2f', fontSize: 12, padding: '10px 16px', textAlign: 'center',
-  },
-  card: {
-    background: '#141820', borderRadius: 14, padding: '16px',
-    border: '1px solid #2b3139',
-  },
-  numCard: {
-    flex: 1, background: '#0d1117', borderRadius: 10, padding: '12px 10px',
-    textAlign: 'center', cursor: 'pointer', border: '1px solid #2b3139',
-  },
-  sectionLabel: {
-    fontSize: 10, color: '#555', fontWeight: 700,
-    letterSpacing: '0.08em', textTransform: 'uppercase', marginBottom: 12,
-  },
-  fieldLabel: {
-    fontSize: 10, color: '#555', fontWeight: 700,
-    letterSpacing: '0.06em', textTransform: 'uppercase', marginBottom: 6,
-  },
-  input: {
-    width: '100%', padding: '12px', borderRadius: 8,
-    background: '#0d1117', color: '#e0e0e0',
-    border: '1px solid #2b3139', fontSize: 13, outline: 'none',
-  },
-  supportBtnLarge: {
-    width: '100%', padding: '14px', borderRadius: 10,
-    background: '#1a2744', color: '#60a5fa',
-    fontWeight: 700, fontSize: 13, border: '1px solid #60a5fa44',
-    cursor: 'pointer', marginTop: 4,
-  },
-  socialBtn: {
-    flex: 1, padding: '9px 4px', borderRadius: 8,
-    background: '#1a2744', color: '#60a5fa',
-    fontWeight: 700, fontSize: 10.5, border: '1px solid #60a5fa33',
-    cursor: 'pointer',
-  },
-        }
