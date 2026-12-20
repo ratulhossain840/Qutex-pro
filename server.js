@@ -31,6 +31,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
 const BOT_TOKEN = need('BOT_TOKEN')
+// ঐচ্ছিক: আলাদা অ্যাডমিন বট। দিলে পেমেন্ট নোটিফিকেশন, /admin ও অ্যাডমিন মিনি অ্যাপ ওই বট দিয়ে চলে
+const ADMIN_BOT_TOKEN = (env.ADMIN_BOT_TOKEN || '').trim()
+const SEP = !!ADMIN_BOT_TOKEN && ADMIN_BOT_TOKEN !== BOT_TOKEN
+const ADMIN_TOKEN = SEP ? ADMIN_BOT_TOKEN : BOT_TOKEN
 const ADMIN_IDS = need('ADMIN_TELEGRAM_ID').split(',').map((s) => s.trim()).filter(Boolean)
 
 let serviceAccount
@@ -142,11 +146,15 @@ function verifyInitData(initData, maxAgeSec = 86400) {
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([k, v]) => `${k}=${v}`)
       .join('\n')
-    const secret = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest()
-    const calc = crypto.createHmac('sha256', secret).update(dcs).digest('hex')
-    const a = Buffer.from(calc, 'hex')
+    const tokens = [BOT_TOKEN]
+    if (typeof ADMIN_BOT_TOKEN === 'string' && ADMIN_BOT_TOKEN) tokens.push(ADMIN_BOT_TOKEN)
     const b = Buffer.from(hash, 'hex')
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null
+    const okSig = tokens.some((tk) => {
+      const secret = crypto.createHmac('sha256', 'WebAppData').update(tk).digest()
+      const a = Buffer.from(crypto.createHmac('sha256', secret).update(dcs).digest('hex'), 'hex')
+      return a.length === b.length && crypto.timingSafeEqual(a, b)
+    })
+    if (!okSig) return null
     const authDate = Number(params.get('auth_date'))
     if (!authDate || Date.now() / 1000 - authDate > maxAgeSec) return null
     const user = JSON.parse(params.get('user') || 'null')
@@ -159,9 +167,9 @@ function verifyInitData(initData, maxAgeSec = 86400) {
 // </initdata>
 
 // ── Telegram API ──────────────────────────────────────────────────
-async function tg(method, body) {
+async function tg(method, body, token = BOT_TOKEN) {
   try {
-    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -173,16 +181,19 @@ async function tg(method, body) {
   }
 }
 
-async function send(chatId, text, extra = {}) {
+async function send(chatId, text, extra = {}, token = BOT_TOKEN) {
   const payload = { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra }
-  let r = await tg('sendMessage', payload)
+  let r = await tg('sendMessage', payload, token)
   if (!r.ok && r.error_code === 429) {
     await sleep(((r.parameters && r.parameters.retry_after) || 1) * 1000 + 200)
-    r = await tg('sendMessage', payload)
+    r = await tg('sendMessage', payload, token)
   }
   if (!r.ok) console.warn(`sendMessage → ${chatId} ব্যর্থ:`, r.description)
   return r
 }
+
+const tgA = (method, body) => tg(method, body, ADMIN_TOKEN)
+const sendA = (chatId, text, extra = {}) => send(chatId, text, extra, ADMIN_TOKEN)
 
 const userRef = (uid) => db.collection('users').doc(String(uid))
 
@@ -444,7 +455,7 @@ async function notifyNewPayment(id) {
   if (pb) kb.push(pb)
   const msgs = []
   for (const a of ADMIN_IDS) {
-    const r = await send(a, adminPaymentText({ ...p, chain }), { reply_markup: { inline_keyboard: kb } })
+    const r = await sendA(a, adminPaymentText({ ...p, chain }), { reply_markup: { inline_keyboard: kb } })
     if (r.ok) msgs.push({ chatId: a, messageId: r.result.message_id })
   }
   await ref.update({ notified: msgs.length > 0, adminMsgs: msgs, notifyTries: FieldValue.increment(1) })
@@ -452,7 +463,7 @@ async function notifyNewPayment(id) {
 
 async function markAdminMessages(p, label) {
   for (const m of p.adminMsgs || []) {
-    await tg('editMessageReplyMarkup', {
+    await tgA('editMessageReplyMarkup', {
       chat_id: m.chatId,
       message_id: m.messageId,
       reply_markup: { inline_keyboard: [[{ text: label, callback_data: 'noop' }]] },
@@ -776,16 +787,38 @@ app.post(`/webhook/${WH_SECRET}`, (req, res) => {
   handleUpdate(req.body).catch((e) => console.error('update error:', e))
 })
 
-async function handleUpdate(u) {
+async function handleUpdate(u, viaAdmin = false) {
   if (u?.callback_query) return onCallback(u.callback_query)
-  if (u?.message?.text) return onMessage(u.message)
+  if (u?.message?.text) return onMessage(u.message, viaAdmin)
 }
 
-async function onMessage(m) {
+// আলাদা অ্যাডমিন বটের webhook
+if (SEP) {
+  app.post(`/webhook-admin/${WH_SECRET}`, (req, res) => {
+    if (!safeEq(req.get('x-telegram-bot-api-secret-token'), WH_SECRET)) return res.sendStatus(403)
+    res.sendStatus(200)
+    handleUpdate(req.body, true).catch((e) => console.error('admin update error:', e))
+  })
+}
+
+async function onMessage(m, viaAdmin = false) {
   if (m.chat?.type !== 'private' || !m.from) return
   const from = String(m.from.id)
   const text = String(m.text || '').trim()
   const isAdmin = ADMIN_IDS.includes(from)
+
+  // অ্যাডমিন বট: শুধু অ্যাডমিন প্যানেল
+  if (viaAdmin) {
+    if (!/^\/(start|admin|panel)(@\w+)?(\s|$)/.test(text)) return
+    if (!isAdmin) { await sendA(m.chat.id, '⛔ এই বট শুধু অ্যাডমিনের জন্য।'); return }
+    const pb = panelButton()
+    await sendA(
+      m.chat.id,
+      pb ? '📊 <b>অ্যাডমিন প্যানেল</b>' : '⚠️ FRONTEND_URL সেট নেই — Render ENV-এ দিন।',
+      pb ? { reply_markup: { inline_keyboard: [pb] } } : {},
+    )
+    return
+  }
 
   if (/^\/start(@\w+)?(\s|$)/.test(text)) {
     const s = await userRef(from).get()
@@ -815,7 +848,7 @@ async function onMessage(m) {
 }
 
 async function onCallback(cb) {
-  const ack = (text, alert = false) => tg('answerCallbackQuery', { callback_query_id: cb.id, text, show_alert: alert })
+  const ack = (text, alert = false) => tgA('answerCallbackQuery', { callback_query_id: cb.id, text, show_alert: alert })
   const fromId = String(cb.from?.id)
   if (!ADMIN_IDS.includes(fromId)) return ack('⛔ অনুমতি নেই', true)
 
@@ -830,7 +863,7 @@ async function onCallback(cb) {
   if (r.error === 'already') {
     await ack(`ℹ️ আগেই প্রসেস হয়েছে (${r.status})`)
     if (cb.message) {
-      await tg('editMessageReplyMarkup', {
+      await tgA('editMessageReplyMarkup', {
         chat_id: cb.message.chat.id,
         message_id: cb.message.message_id,
         reply_markup: { inline_keyboard: [[{ text: r.status === 'approved' ? '✅ কনফার্ম হয়েছে' : '❌ রিজেক্ট হয়েছে', callback_data: 'noop' }]] },
@@ -840,7 +873,7 @@ async function onCallback(cb) {
   }
   await ack(action === 'approve' ? '✅ কনফার্ম সফল' : '❌ রিজেক্ট করা হয়েছে')
   if (!r.userNotified) {
-    await send(
+    await sendA(
       fromId,
       `⚠️ ইউজার <code>${esc(r.p.userId)}</code> (${esc(r.p.name)})-কে বার্তা পাঠানো যায়নি — সম্ভবত বট Start করেননি বা ব্লক করেছেন।\nঅ্যাপে তার স্ট্যাটাস ঠিকই আপডেট হয়েছে।`,
     )
@@ -911,11 +944,25 @@ app.listen(PORT, async () => {
     })
     console.log('Webhook:', r.ok ? 'OK' : r.description)
 
+    if (SEP) {
+      const ra = await tgA('setWebhook', {
+        url: `${BASE_URL}/webhook-admin/${WH_SECRET}`,
+        secret_token: WH_SECRET,
+        allowed_updates: ['message', 'callback_query'],
+      })
+      console.log('Admin webhook:', ra.ok ? 'OK' : ra.description)
+      if (CFG.frontendUrl) {
+        await tgA('setChatMenuButton', {
+          menu_button: { type: 'web_app', text: '📊 Admin', web_app: { url: `${CFG.frontendUrl}/admin.html` } },
+        })
+      }
+    }
+
     if (CFG.frontendUrl) {
       await tg('setChatMenuButton', {
         menu_button: { type: 'web_app', text: 'Open App', web_app: { url: CFG.frontendUrl } },
       })
-      for (const a of ADMIN_IDS) {
+      for (const a of SEP ? [] : ADMIN_IDS) {
         await tg('setChatMenuButton', {
           chat_id: a,
           menu_button: { type: 'web_app', text: '📊 Admin', web_app: { url: `${CFG.frontendUrl}/admin.html` } },
