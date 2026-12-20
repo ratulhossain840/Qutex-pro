@@ -273,6 +273,8 @@ export default function App() {
   const saveKeys = () => {
     const g = cleanKeys(draftG)
     saveGeminiKeys(g); setGKeys(g)
+    const typed = draftG.map((x) => x.trim()).filter(Boolean).length
+    if (typed > g.length) { setGTest((x) => ({ ...x, 0: { ok: false, status: 'format' } })); haptic('error') }
     if (draftTd.trim()) { saveTwelveKey(draftTd.trim()); setTdKey(draftTd.trim()); setDraftTd('') }
     warmUp(g)
     setSavedMsg(true); setTimeout(() => setSavedMsg(false), 1800)
