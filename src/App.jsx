@@ -125,9 +125,15 @@ export default function App() {
   useEffect(() => {
     const onVis = () => { if (document.visibilityState === 'visible' && boot === 'ok') loadMe() }
     document.addEventListener('visibilitychange', onVis)
-    const iv = setInterval(() => { if (me?.status === 'pending' || me?.pendingPayment) loadMe() }, 30000)
-    return () => { document.removeEventListener('visibilitychange', onVis); clearInterval(iv) }
-  }, [boot, me?.status, me?.pendingPayment, loadMe])
+    window.addEventListener('focus', onVis)
+    // অনুমোদনের পর অ্যাপ খোলা থাকলেও প্রিমিয়াম নিজে চালু হবে (Telegram WebView-তে visibilitychange ভরসাযোগ্য নয়)
+    const iv = setInterval(() => { if (boot === 'ok' && document.visibilityState === 'visible') loadMe() }, 15000)
+    return () => { document.removeEventListener('visibilitychange', onVis); window.removeEventListener('focus', onVis); clearInterval(iv) }
+  }, [boot, loadMe])
+
+  // পেমেন্ট পেজ খুললে সাথে সাথে সর্বশেষ স্ট্যাটাস আনা; প্রিমিয়াম হলে পেজ বন্ধ
+  useEffect(() => { if (showPay) loadMe() }, [showPay]) // eslint-disable-line
+  useEffect(() => { if (me?.status === 'approved') { setShowPay(false) } }, [me?.status])
 
   // ── ঘড়ি ──
   useEffect(() => {
@@ -203,14 +209,19 @@ export default function App() {
     if (busyRef.current) return
     if (!tdKey) { setShowSettings(true); setStatus({ k: 'st.needKey', extra: '' }); return }
     if (locked) return
-    if (!isPremium && me && me.freeLeft !== null && me.freeLeft <= 0) { setStatus({ k: 'st.freeLimit', extra: '' }); setShowPay(true); return }
-
     busyRef.current = true
     setScanning(true)
     setLate(false); setGhost(null); setSig(null); setBt(null)
     setStatus({ k: 'st.fetching', extra: '' })
     const t0 = Date.now()
     try {
+      // কোটা শেষ দেখালে আগে সার্ভার থেকে তাজা স্ট্যাটাস (পেমেন্ট অনুমোদিত হয়ে থাকতে পারে)
+      let premium = isPremium
+      if (!premium && me && me.freeLeft !== null && me.freeLeft <= 0) {
+        const fresh = await getMe(lang)
+        if (fresh.ok) { setMe(fresh); premium = fresh.status === 'approved' }
+        if (!premium && (!fresh.ok || fresh.freeLeft <= 0)) { setStatus({ k: 'st.freeLimit', extra: '' }); setShowPay(true); return }
+      }
       const r = await fetchCandles(market.td, tdKey, { size: 150 })
       if (!r.ok) { setStatus({ k: 'st.error', extra: tErr(lang, r.error) }); return }
       const closed = closedCandles(r.candles)
@@ -238,7 +249,7 @@ export default function App() {
       if (lateBy > LATE_AFTER_SEC) { setLate(true); setStatus({ k: 'st.noSignal', extra: L('sig.late') }); return }
 
       // ফ্রি কোটা সার্ভারে গণনা
-      if (!isPremium) {
+      if (!premium) {
         const c = await consumeSignal()
         if (!c.ok || c.ok === false) { setStatus({ k: 'st.freeLimit', extra: '' }); setShowPay(true); return }
         if (c.left !== undefined) setMe((m) => (m ? { ...m, freeLeft: c.left } : m))
