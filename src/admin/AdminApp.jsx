@@ -127,7 +127,7 @@ export default function AdminApp() {
     const r = await adminDashboard()
     if (r.ok) { setDash(r); setState('ok'); return }
     setErrCode(r.error || '')
-    setState(r.status === 403 || r.error === 'forbidden' ? 'denied' : r.error === 'unauthorized' ? 'denied' : 'error')
+    setState(r.httpStatus === 403 || r.error === 'forbidden' ? 'denied' : r.error === 'unauthorized' ? 'denied' : 'error')
   }, [])
 
   const loadPays = useCallback(async (f = pFilter) => {
