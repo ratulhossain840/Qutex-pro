@@ -61,7 +61,7 @@ export function cleanKeys(keys) {
   for (const k of arr) {
     const s = String(k || '').trim()
     // নতুন Google key ফরম্যাটে '.' থাকে (যেমন AQ.Ab8...), তাই '.' অনুমোদিত
-    if (s.length >= 20 && s.length <= 200 && /^\S+$/.test(s) && !out.includes(s)) out.push(s)
+    if (s.length >= 20 && s.length <= 150 && /^[A-Za-z0-9._-]+$/.test(s) && !out.includes(s)) out.push(s)
     if (out.length === 4) break
   }
   return out
