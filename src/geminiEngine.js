@@ -18,25 +18,26 @@ const API_BASE = 'https://generativelanguage.googleapis.com/v1beta'
 
 // তালিকা না পেলে (ভালো → সাধারণ)। 404 হলে মডেলটি ৩০ মিনিট বাদ।
 const PREFERRED_MODELS = [
-  'gemini-flash-latest',
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
-  'gemini-3.7-flash',
-  'gemini-3.6-flash',
-  'gemini-3.5-flash',
   'gemini-flash-lite-latest',
+  'gemini-flash-latest',
+  'gemini-3.6-flash',
   'gemini-3.1-flash-lite',
   'gemini-3-flash-preview',
   'gemini-2.5-flash',
 ]
 
-const DEFAULT_BUDGET_MS = 3200
-const PER_CALL_MS = 3000
-const HEDGE_MS = 1300
+// Ghost ক্যান্ডেল ব্যাকগ্রাউন্ডে আসে (সিগনাল আটকায় না), তাই Gemini-কে যুক্তিসঙ্গত সময় দেওয়া হয়।
+// আগে ৩.২ সেকেন্ড ছিল — নতুন মডেল সাধারণত ২–৬ সেকেন্ড নেয়, তাই প্রতিবার timeout হতো।
+const DEFAULT_BUDGET_MS = 9000
+const PER_CALL_MS = 8000
+const HEDGE_MS = 2500
 const MAX_PAIRS = 6
 const LIST_TTL = 6 * 60 * 60 * 1000
 const LS_KEY = 'qx_gemini_models_v2'
 
-const CD = { TEMP: 45e3, SLOW: 90e3, QUOTA: 90e3, DAY: 60 * 60e3, DEAD_KEY: 10 * 60e3, GONE: 30 * 60e3 }
+const CD = { TEMP: 20e3, SLOW: 20e3, QUOTA: 90e3, DAY: 60 * 60e3, DEAD_KEY: 10 * 60e3, GONE: 30 * 60e3 }
 
 const cooldown = new Map() // 'KM|kid|model' | 'K|kid' | 'M|model' → মেয়াদ (ms)
 const noThink = new Set()
@@ -61,7 +62,7 @@ export function cleanKeys(keys) {
   for (const k of arr) {
     const s = String(k || '').trim()
     // নতুন Google key ফরম্যাটে '.' থাকে (যেমন AQ.Ab8...), তাই '.' অনুমোদিত
-    if (s.length >= 20 && s.length <= 150 && /^[A-Za-z0-9._-]+$/.test(s) && !out.includes(s)) out.push(s)
+    if (s.length >= 20 && s.length <= 200 && /^\S+$/.test(s) && !out.includes(s)) out.push(s)
     if (out.length === 4) break
   }
   return out
@@ -106,10 +107,10 @@ function buildChain(list) {
     .sort((a, b) => b.ver - a.ver || Number(a.lite) - Number(b.lite) || Number(a.prev) - Number(b.prev))
   const full = items.filter((x) => !x.lite).map((x) => x.name)
   const lite = items.filter((x) => x.lite).map((x) => x.name)
-  // সবচেয়ে নতুন flash, তারপর সবচেয়ে নতুন lite (দ্রুত বিকল্প), তারপর বাকি
+  // দ্রুততার জন্য সবচেয়ে নতুন lite আগে (ghost ক্যান্ডেলে গতিই মুখ্য), তারপর সবচেয়ে নতুন flash, তারপর বাকি
   const ordered = []
-  if (full[0]) ordered.push(full[0])
   if (lite[0]) ordered.push(lite[0])
+  if (full[0]) ordered.push(full[0])
   for (const n of [...full.slice(1), ...lite.slice(1)]) ordered.push(n)
   for (const n of ['gemini-flash-latest', 'gemini-flash-lite-latest']) if (list.includes(n) && !ordered.includes(n)) ordered.push(n)
   return ordered.length ? ordered : PREFERRED_MODELS.slice()
@@ -150,17 +151,38 @@ export function warmUp(keys) {
   })()
 }
 
-// সেটিংসের "টেস্ট" বাটনের জন্য
+// সেটিংসের "টেস্ট" বাটন: ১) key বৈধ কিনা ২) সত্যিই generate করতে পারে কিনা (মডেল ও সময় সহ)
 export async function testGeminiKey(key) {
   const k = String(key || '').trim()
   if (!k) return { ok: false, status: 'EMPTY' }
+  let listed = null
   try {
-    const { res, data } = await timedFetch(`${API_BASE}/models?pageSize=1&key=${encodeURIComponent(k)}`, {}, 7000)
-    if (res.ok) return { ok: true, status: 200 }
-    return { ok: false, status: res.status, message: data?.error?.message || '' }
+    const { res, data } = await timedFetch(`${API_BASE}/models?pageSize=200&key=${encodeURIComponent(k)}`, {}, 8000)
+    if (!res.ok) return { ok: false, status: res.status, message: data?.error?.message || '' }
+    if (Array.isArray(data.models)) {
+      listed = data.models.filter((m) => (m.supportedGenerationMethods || []).includes('generateContent')).map((m) => m.name.replace(/^models\//, ''))
+      modelCache = { at: Date.now(), list: listed }
+      lsSet(modelCache)
+    }
   } catch (e) {
     return { ok: false, status: e?.timedOut ? 'TIMEOUT' : 'NETWORK' }
   }
+  const chain = buildChain(listed || modelCache.list).slice(0, 3)
+  let lastErr = null
+  for (const model of chain) {
+    const t0 = Date.now()
+    const body = { contents: [{ role: 'user', parts: [{ text: 'Reply with the single word: OK' }] }], generationConfig: { maxOutputTokens: 64, temperature: 0 } }
+    if (/^gemini-(\d|flash|pro)/.test(model) && !/^gemini-2/.test(model)) body.generationConfig.thinkingConfig = { thinkingLevel: /lite/.test(model) ? 'minimal' : 'low' }
+    try {
+      const { res, data } = await timedFetch(`${API_BASE}/models/${model}:generateContent?key=${encodeURIComponent(k)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, 9000)
+      if (res.ok && !data.error) return { ok: true, status: 200, model, ms: Date.now() - t0 }
+      lastErr = { status: res.status, message: data?.error?.message || '', model }
+    } catch (e) {
+      lastErr = { status: e?.timedOut ? 'TIMEOUT' : 'NETWORK', message: '', model }
+    }
+  }
+  // key বৈধ, কিন্তু কোনো মডেলে generate হয়নি
+  return { ok: false, status: lastErr?.status ?? 'UNKNOWN', message: lastErr?.message || '', model: lastErr?.model }
 }
 
 // ──────────────────────────────────────────────
@@ -281,7 +303,8 @@ async function runOne({ kid, key, model, kIdx }, ctx, signal, ms) {
   const attempt = async (think) => {
     const body = JSON.parse(JSON.stringify(ctx.baseBody))
     if (think) {
-      if (/^gemini-(\d|flash|pro)/.test(model) && !/^gemini-2/.test(model)) body.generationConfig.thinkingConfig = { thinkingLevel: 'low' }
+      // Gemini 3.x: thinkingLevel (lite → minimal, বড় flash → low; 3.8-flash-এ minimal এরর দেয়)
+      if (/^gemini-(\d|flash|pro)/.test(model) && !/^gemini-2/.test(model)) body.generationConfig.thinkingConfig = { thinkingLevel: /lite/.test(model) ? 'minimal' : 'low' }
       else if (/^gemini-2\.5-flash/.test(model)) body.generationConfig.thinkingConfig = { thinkingBudget: 0 }
     }
     try {
@@ -299,6 +322,8 @@ async function runOne({ kid, key, model, kIdx }, ctx, signal, ms) {
     noThink.add(model)
     r = await attempt(false)
   }
+  // EMPTY (MAX_TOKENS) হলে চিন্তা বন্ধ করে আরেকবার — শুধু সময় থাকলে
+  // (নিচের parse-এর পরে সিদ্ধান্ত হয়, এখানে কিছু করার নেই)
   if (r.status === 'ABORT') return { ok: false, status: 'ABORT', kIdx, model }
 
   if (r.ok) {
@@ -406,26 +431,31 @@ export async function predictNextCandles(keys, market, candles, engine, opts = {
   const baseBody = {
     systemInstruction: { role: 'system', parts: [{ text: SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: buildPrompt({ market, candles, engine, decimals, lastClose, lang }) }] }],
-    generationConfig: { temperature: 0.15, maxOutputTokens: 1024, candidateCount: 1 },
+    generationConfig: { temperature: 0.15, maxOutputTokens: 2048, candidateCount: 1 },
   }
   const ctx = { baseBody, decimals, lastClose, atr: engine?.atr || 0 }
 
   // মডেল চেইন (শেষবার কাজ করা মডেল আগে)
   let chain = currentChain().filter((m) => !isCool(`M|${m}`))
   if (lastWorking && chain.includes(lastWorking)) chain = [lastWorking, ...chain.filter((m) => m !== lastWorking)]
-  if (!chain.length) chain = currentChain().slice(0, 2)
+  let forceAll = false
+  if (!chain.length) { chain = currentChain().slice(0, 2); forceAll = true } // সব মডেল বিশ্রামে → তবু চেষ্টা
   chain = chain.slice(0, 3)
 
   // key ঘুরিয়ে ব্যবহার (rr) → লোড ভাগ হয়
   const start = rr++ % ks.length
   const order = ks.map((_, i) => (i + start) % ks.length)
+  // মডেল ও key ঘুরিয়ে সাজানো: প্রথম hedge-ই অন্য মডেলে যায় (একটি মডেল ভারাক্রান্ত হলে সব key পুড়ে না)
   const pairs = []
-  for (const model of chain) {
-    for (const i of order) {
+  for (let r = 0; r < order.length; r++) {
+    for (let j = 0; j < chain.length; j++) {
+      const model = chain[j]
+      const i = order[(j + r) % order.length]
       const key = ks[i]
       const kid = kidOf(key)
-      if (isCool(`K|${kid}`) || isCool(`KM|${kid}|${model}`)) continue
-      pairs.push({ kid, key, model, kIdx: i })
+      if (pairs.some((q) => q.model === model && q.kIdx === i)) continue
+      if (!forceAll && (isCool(`K|${kid}`) || isCool(`KM|${kid}|${model}`))) continue
+      pairs.push({ kid, key, model, kIdx: i, force: forceAll })
     }
   }
   const use = pairs.slice(0, MAX_PAIRS)
