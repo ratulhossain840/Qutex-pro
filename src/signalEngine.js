@@ -474,32 +474,48 @@ export const runSignalEngine = (candles, opts = {}) => {
   }
 
   // ── সিদ্ধান্ত ──
+  // গ্রেড A (শক্ত): আগের কড়া নিয়ম। গ্রেড B (মাঝারি): কম শর্ত — বেশি সিগনাল, কিন্তু ঝুঁকিও বেশি।
+  // B-তেও FRVP ব্লক, বিরোধী গ্রুপ ও রেজিম-চেক বহাল; শুধু ভোট-সংখ্যা ও কনফার্মেশন কিছুটা নরম।
   const side = S > 0 ? 1 : -1
   const strongSide = side > 0 ? sb : se
-  if (strongSide < 4 || confidence < 70) return { ...result, reason: 'weak' }
-  if (side > 0 ? strength < 65 : strength > 35) return { ...result, reason: 'weak' }
-
   const gs = Object.entries(groups)
+  const net = (g) => (groups[g] ? groups[g].net * side : 0) // নিজের দিকে ধনাত্মক
   const confirm = gs.filter(([, g]) => Math.sign(g.net) === side && Math.abs(g.net) >= 0.25).length
   const oppose = gs.filter(([, g]) => Math.sign(g.net) === -side && Math.abs(g.net) >= 0.4 && g.mult >= 0.7).length
-  if (confirm < 2) return { ...result, reason: 'no_confirm' }
-  if (oppose > 0) return { ...result, reason: 'conflict' }
+  const sideStrength = side > 0 ? strength : 100 - strength // ৫০–১০০
+  const blockedByVp = !!(frvp && ((side > 0 && frvp.block.call) || (side < 0 && frvp.block.put)))
 
-  if (regime === 'trend') {
-    const tr = groups.trend
-    if (!tr || Math.sign(tr.net) !== side || Math.abs(tr.net) < 0.4) return { ...result, reason: 'no_confirm' }
-  } else if (regime === 'range') {
-    // রেঞ্জে শুধু প্রান্তে (ওভারসোল্ড/ওভারবট বা শক্ত জোন) এন্ট্রি
+  // রেজিম-ভিত্তিক মূল সমর্থন
+  const trendOk = (min) => net('trend') >= min
+  const rangeOk = () => {
     const rv = outVotes.filter((x) => x.group === 'rev' && x.strong && Math.sign(x.v) === side).length
-    const vp = groups.vp && Math.sign(groups.vp.net) === side && Math.abs(groups.vp.net) >= 0.3
-    if (rv < 1 && !vp) return { ...result, reason: 'no_confirm' }
+    return rv >= 1 || net('vp') >= 0.3
   }
 
-  if (frvp && ((side > 0 && frvp.block.call) || (side < 0 && frvp.block.put))) {
-    return { ...result, reason: 'blocked', blocked: true }
+  const gradeA = () => {
+    if (strongSide < 4 || confidence < 70 || sideStrength < 65) return 'weak'
+    if (confirm < 2) return 'no_confirm'
+    if (oppose > 0) return 'conflict'
+    if (regime === 'trend' && !trendOk(0.4)) return 'no_confirm'
+    if (regime === 'range' && !rangeOk()) return 'no_confirm'
+    if (blockedByVp) return 'blocked'
+    return null
+  }
+  const gradeB = () => {
+    if (strongSide < 4 || confidence < 70 || sideStrength < 62) return 'weak'
+    if (oppose > 0) return 'conflict'
+    if (regime === 'range') { if (!rangeOk()) return 'no_confirm' }
+    else if (!trendOk(0.3)) return 'no_confirm'
+    if (blockedByVp) return 'blocked'
+    return null
   }
 
-  return { ...result, direction: side > 0 ? 'CALL' : 'PUT' }
+  const failA = gradeA()
+  if (!failA) return { ...result, direction: side > 0 ? 'CALL' : 'PUT', grade: 'A' }
+  if (opts.strictOnly) return { ...result, reason: failA, blocked: failA === 'blocked' }
+  const failB = gradeB()
+  if (!failB) return { ...result, direction: side > 0 ? 'CALL' : 'PUT', grade: 'B' }
+  return { ...result, reason: failB, blocked: failB === 'blocked' }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -510,25 +526,26 @@ export const runSignalEngine = (candles, opts = {}) => {
 export function backtestEngine(candles, { maxScans = 400, step = 1, useFrvp = true } = {}) {
   const n = candles.length
   const startMin = MIN_CANDLES + 5
-  if (n < startMin + 5) return { scans: 0, signals: 0, wins: 0, losses: 0, ties: 0, winRate: null }
+  const empty = () => ({ signals: 0, wins: 0, losses: 0, ties: 0, winRate: null })
+  if (n < startMin + 5) return { scans: 0, ...empty(), byGrade: { A: empty(), B: empty() } }
   const from = Math.max(startMin, n - 1 - maxScans * step)
+  const tot = empty()
+  const byGrade = { A: empty(), B: empty() }
   let scans = 0
-  let signals = 0
-  let wins = 0
-  let losses = 0
-  let ties = 0
   for (let i = from; i < n - 1; i += step) {
     scans++
     const r = runSignalEngine(candles.slice(0, i + 1), { raw: true, useFrvp })
     if (!r.direction) continue
-    signals++
     const e = candles[i + 1]
     const o = num(e.open)
     const c = num(e.close)
-    if (c === o) ties++
-    else if ((r.direction === 'CALL') === (c > o)) wins++
-    else losses++
+    for (const b of [tot, byGrade[r.grade || 'A']]) {
+      b.signals++
+      if (c === o) b.ties++
+      else if ((r.direction === 'CALL') === (c > o)) b.wins++
+      else b.losses++
+    }
   }
-  const decided = wins + losses
-  return { scans, signals, wins, losses, ties, winRate: decided ? wins / decided : null }
+  const fin = (b) => ({ ...b, winRate: b.wins + b.losses ? b.wins / (b.wins + b.losses) : null })
+  return { scans, ...fin(tot), byGrade: { A: fin(byGrade.A), B: fin(byGrade.B) } }
 }
