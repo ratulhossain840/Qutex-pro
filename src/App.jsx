@@ -29,7 +29,8 @@ const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
-const APP_BUILD = 'b6-2026-12-22'
+const APP_BUILD = 'b8-2026-12-23'
+const GEN_SEC = 55 // প্রতি মিনিটের এই সেকেন্ডে সিগনাল জেনারেট (পরের ক্যান্ডেলে এন্ট্রি)
 const DAILY_TARGET_PCT = 10
 const LATE_AFTER_SEC = 20 // এন্ট্রি ক্যান্ডেল শুরুর এত সেকেন্ড পরে সিগনাল পেলে "দেরি"
 
@@ -100,6 +101,8 @@ export default function App() {
   const [bt, setBt] = useState(null)
   const [needManual, setNeedManual] = useState(false)
   const [showSes, setShowSes] = useState(false)
+  const [armed, setArmed] = useState(false)
+  const [strictOnly, setStrictOnly] = useState(() => store.get('qx_strict', false) === true)
 
   const busyRef = useRef(false)
   const checkingRef = useRef(false)
@@ -175,6 +178,19 @@ export default function App() {
     store.set('qx_market', market.td)
     if (!tdKey || boot !== 'ok') return undefined
     const h = setTimeout(async () => {
+      // মিনিটের ১৫ সেকেন্ড পেরোলে এই ক্যান্ডেলে এন্ট্রি দেরি হয় → পরের ক্যান্ডেল বন্ধ হওয়া পর্যন্ত অপেক্ষা,
+      // তারপর তাজা ডেটায় বিশ্লেষণ (আগে "দেরি হয়ে গেছে" বলে সিগনাল নষ্ট হতো)
+      {
+        const sec = (Date.now() / 1000) % 60
+        if (sec > LATE_AFTER_SEC - 5) {
+          const until = Date.now() + Math.ceil((60 - sec) * 1000) + 1500
+          while (Date.now() < until) {
+            setStatus({ k: 'st.waitCandle', extra: `${Math.ceil((until - Date.now()) / 1000)}s` })
+            await new Promise((r) => setTimeout(r, 500))
+          }
+          setStatus({ k: 'st.fetching', extra: '' })
+        }
+      }
       const r = await fetchCandles(market.td, tdKey, { size: 150 })
       if (!r.ok) return
       const closed = closedCandles(r.candles)
@@ -242,11 +258,15 @@ export default function App() {
       }
       const r = await fetchCandles(market.td, tdKey, { size: 150 })
       if (!r.ok) { setStatus({ k: 'st.error', extra: tErr(lang, r.error) }); return }
-      const closed = closedCandles(r.candles)
+      // মিনিটের ৫০ সেকেন্ডের পরে চলমান ক্যান্ডেল প্রায় শেষ — সেটিকে ধরে বিশ্লেষণ করলে এন্ট্রি হয় ঠিক পরের ক্যান্ডেলে
+      const nowS = Date.now() / 1000
+      const curStart = Math.floor(nowS / 60) * 60
+      const usePre = nowS % 60 >= 50 && candleTime(r.candles[r.candles.length - 1]) === curStart
+      const closed = usePre ? r.candles : closedCandles(r.candles)
       setCandles(closed)
       if (closed.length < MIN_CANDLES) { setStatus({ k: 'st.noSignal', extra: L('why.few') }); return }
 
-      const res = runSignalEngine(closed)
+      const res = runSignalEngine(closed, { strictOnly, raw: usePre })
       setSig(res)
       setTookMs(Date.now() - t0)
 
@@ -285,7 +305,12 @@ export default function App() {
       busyRef.current = false
       setScanning(false)
     }
-  }, [tdKey, locked, isPremium, me, market, lang]) // eslint-disable-line
+  }, [tdKey, locked, isPremium, me, market, lang, strictOnly]) // eslint-disable-line
+
+  // ── ৫৫ সেকেন্ডে অটো-জেনারেট (বাটন আগে চাপলে "অস্ত্রসজ্জিত" থাকে) ──
+  useEffect(() => {
+    if (armed && Math.floor(now / 1000) % 60 >= GEN_SEC) { setArmed(false); generate() }
+  }, [now, armed, generate])
 
   // ── সেটিংস অ্যাকশন ──
   const saveKeys = () => {
@@ -321,6 +346,9 @@ export default function App() {
   }
 
   // ── গণনা ──
+  const secNow = Math.floor(now / 1000) % 60
+  const inGenWin = secNow >= GEN_SEC
+  const toGen = inGenWin ? 0 : GEN_SEC - secNow
   const entryMs = (sig?.entryTime || 0) * 1000
   const entryLeft = sig?.direction && entryMs ? Math.ceil((entryMs - now) / 1000) : 0
   const base = baseTrade(bank.dayStart)
@@ -360,9 +388,14 @@ export default function App() {
     <div style={{ background: C.bg, color: C.text, fontFamily: "'Inter',sans-serif", minHeight: '100dvh', overflowX: 'hidden' }}>
       {/* ── হেডার ── */}
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: C.card, borderBottom: `1px solid ${C.border}`, fontSize: 11, fontWeight: 700, gap: 6 }}>
-        <span style={{ color: statusColor, overflow: 'hidden', wordBreak: 'break-word', lineHeight: 1.2, fontSize: 10, flex: '0 0 64px', maxHeight: 36 }}>
-          {L(status.k)}{status.extra ? ` · ${status.extra}` : ''}
-        </span>
+        <div style={{ flex: '0 0 66px', display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+          <span style={{ color: statusColor, overflow: 'hidden', wordBreak: 'break-word', lineHeight: 1.2, fontSize: 10, maxHeight: 24 }}>
+            {L(status.k)}{status.extra ? ` · ${status.extra}` : ''}
+          </span>
+          <span style={{ color: C.gold, fontSize: 11, fontWeight: 800, fontVariantNumeric: 'tabular-nums', letterSpacing: 0.2, whiteSpace: 'nowrap' }}>
+            🕒 {new Date(now).toLocaleTimeString('en-GB', { hour12: false })}
+          </span>
+        </div>
         <div onClick={() => { setShowSes((v) => !v); haptic('light') }} role="button" aria-label={L('ses.title')}
           style={{ flex: 1, minWidth: 0, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 3, cursor: 'pointer' }}>
           {sesStates.map((s) => {
@@ -459,6 +492,11 @@ export default function App() {
                 </div>
               )}
               {!ghost.ok && <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>{L('ghost.engineOnly')}</div>}
+              {!ghost.ok && ghost.errors?.length > 0 && (
+                <div style={{ fontSize: 9.5, color: C.muted, marginTop: 3, wordBreak: 'break-word' }}>
+                  {ghost.errors.slice(0, 4).map((e) => `${String(e.model || '').replace('gemini-', '')} #${e.key}: ${e.status}`).join(' · ')}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -473,6 +511,23 @@ export default function App() {
           </div>
         ) : (
           <>
+            {/* ── মিনিট কাউন্টডাউন: ৫৫ সেকেন্ডে জেনারেট ── */}
+            <div style={{ borderRadius: 12, padding: '10px 14px', background: C.card, border: `1px solid ${inGenWin ? C.green : C.gold}66`, textAlign: 'center' }}>
+              <div style={{ fontSize: 12.5, fontWeight: 900, color: inGenWin ? C.green : C.gold }}>
+                {inGenWin ? L('clk.go') : L('clk.wait')}
+              </div>
+              <div style={{ fontSize: 30, fontWeight: 900, lineHeight: 1.15, color: inGenWin ? C.green : C.text, fontVariantNumeric: 'tabular-nums' }}>
+                {inGenWin ? 60 - secNow : toGen}<span style={{ fontSize: 12, color: C.muted, fontWeight: 700 }}> {L('clk.sec')}</span>
+              </div>
+              <div style={{ fontSize: 10.5, color: C.muted }}>
+                {inGenWin ? L('clk.close', { s: 60 - secNow }) : L('clk.in', { s: toGen })}
+              </div>
+              <div style={{ height: 4, borderRadius: 2, background: C.panel, marginTop: 7, overflow: 'hidden' }}>
+                <div style={{ width: `${(secNow / 60) * 100}%`, height: '100%', background: inGenWin ? C.green : C.gold, transition: 'width 0.9s linear' }} />
+              </div>
+              <div style={{ fontSize: 9.5, color: C.muted, marginTop: 6 }}>{L('clk.hint')}</div>
+            </div>
+
             {/* ── সিগনাল কার্ড ── */}
             <div style={{ borderRadius: 14, padding: 16, background: C.card, border: `2px solid ${dir ? sigColor : C.border}`, boxShadow: dir ? `0 0 24px ${sigColor}33` : 'none' }}>
               <div style={{ textAlign: 'center', fontSize: 20, fontWeight: 900, color: sigColor, marginBottom: 10 }}>
@@ -491,6 +546,11 @@ export default function App() {
                     <span style={{ background: `${sig.confidence >= 80 ? C.green : C.gold}22`, color: sig.confidence >= 80 ? C.green : C.gold, border: `1px solid ${sig.confidence >= 80 ? C.green : C.gold}55`, borderRadius: 20, padding: '3px 14px', fontSize: 11, fontWeight: 700 }}>
                       {L('sig.confidence', { n: sig.confidence })}
                     </span>
+                    {sig.grade && (
+                      <div style={{ marginTop: 6, fontSize: 11, fontWeight: 800, color: sig.grade === 'A' ? C.green : C.gold }}>
+                        {L(sig.grade === 'A' ? 'sig.gradeA' : 'sig.gradeB')}
+                      </div>
+                    )}
                   </div>
                   <div style={{ textAlign: 'center', fontSize: 12, fontWeight: 800, color: C.gold, marginBottom: 8 }}>
                     {trade?.level > 1 ? L('sig.martingale', { n: trade.level, amt: fmt(trade.amount) }) : L('sig.trade', { amt: fmt(trade?.amount || curAmount) })}
@@ -567,8 +627,8 @@ export default function App() {
             </select>
 
             <div style={{ display: 'flex', gap: 8 }}>
-              <Btn onClick={generate} disabled={scanning || !tdKey} style={{ flex: 2, padding: 14, borderRadius: 8, fontWeight: 800, fontSize: 13, background: scanning ? C.panel : C.green, color: scanning ? C.muted : '#000', opacity: tdKey ? 1 : 0.5 }}>
-                {scanning ? L('sig.scanning') : L('sig.generate')}
+              <Btn onClick={() => { if (!tdKey) return; if (secNow >= GEN_SEC) generate(); else setArmed((v) => !v) }} disabled={scanning || !tdKey} style={{ flex: 2, padding: 14, borderRadius: 8, fontWeight: 800, fontSize: 13, background: scanning ? C.panel : armed ? C.gold : C.green, color: scanning ? C.muted : '#000', opacity: tdKey ? 1 : 0.5 }}>
+                {scanning ? L('sig.scanning') : armed ? L('sig.armed', { s: toGen }) : L('sig.generate')}
               </Btn>
               <Btn onClick={() => setShowSettings((s) => !s)} style={{ flex: 1, padding: 14, borderRadius: 8, background: C.panel, color: C.blue, fontWeight: 700, fontSize: 13, border: `1px solid ${C.border}` }}>⚙️</Btn>
             </div>
@@ -599,7 +659,14 @@ export default function App() {
               </div>
             ))}
             <div style={{ fontSize: 10.5, color: gKeys.length ? C.green : C.muted }}>{gKeys.length ? L('set.gemini.count', { n: gKeys.length }) : L('set.gemini.none')}</div>
-            {Object.values(gTest).some((x) => x && x.ok === false) && <div style={{ fontSize: 10.5, color: C.red }}>{L('set.gemini.bad', { s: Object.values(gTest).find((x) => x && x.ok === false)?.status })}</div>}
+            {Object.entries(gTest).filter(([, x]) => x && x.ok).map(([i, x]) => (
+              <div key={i} style={{ fontSize: 10.5, color: C.green }}>#{Number(i) + 1} {L('set.gemini.okModel', { m: x.model || '', s: ((x.ms || 0) / 1000).toFixed(1) })}</div>
+            ))}
+            {Object.values(gTest).some((x) => x && x.ok === false) && (
+              <div style={{ fontSize: 10.5, color: C.red }}>
+                {(() => { const x = Object.values(gTest).find((y) => y && y.ok === false); return L('set.gemini.bad', { s: `${x.status}${x.model ? ' · ' + x.model : ''}` }) })()}
+              </div>
+            )}
 
             <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginTop: 6 }}>{L('set.td.title')}</div>
             {tdKey && (
@@ -635,6 +702,11 @@ export default function App() {
               <Btn onClick={async () => { const ok = await loadMe(); haptic(ok ? 'success' : 'error') }} style={{ marginTop: 4, padding: '8px 12px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.refresh')} status</Btn>
             </div>
 
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: C.text, marginTop: 6, cursor: 'pointer' }}>
+              <input type="checkbox" checked={strictOnly} onChange={(e) => { setStrictOnly(e.target.checked); store.set('qx_strict', e.target.checked) }} />
+              {L('set.strict')}
+            </label>
+
             <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4 }}>
               <div style={{ fontSize: 11, color: C.gold, fontWeight: 800, marginBottom: 6 }}>{L('bt.title')}</div>
               <Btn onClick={runBacktest} disabled={!tdKey || bt?.busy} style={{ width: '100%', padding: 11, borderRadius: 8, background: C.panel, color: C.blue, fontWeight: 800, fontSize: 12, border: `1px solid ${C.border}` }}>
@@ -644,6 +716,11 @@ export default function App() {
                 <div style={{ fontSize: 11.5, marginTop: 8, color: bt.err ? C.red : C.text, lineHeight: 1.6 }}>
                   {bt.err ? tErr(lang, bt.err)
                     : L('bt.result', { scans: bt.scans, signals: bt.signals, w: bt.wins, l: bt.losses, r: bt.winRate === null ? L('bt.na') : `${(bt.winRate * 100).toFixed(1)}%` })}
+                  {!bt.err && bt.byGrade && (
+                    <div style={{ marginTop: 4, color: C.muted }}>
+                      {['A', 'B'].map((g) => L('bt.grade', { g, n: bt.byGrade[g].signals, r: bt.byGrade[g].winRate === null ? L('bt.na') : `${(bt.byGrade[g].winRate * 100).toFixed(1)}%` })).join(' · ')}
+                    </div>
+                  )}
                 </div>
               )}
               <div style={{ fontSize: 10, color: C.muted, marginTop: 6, lineHeight: 1.6 }}>{L('bt.note')}</div>
