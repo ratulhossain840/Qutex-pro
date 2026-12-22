@@ -360,7 +360,7 @@ export default function App() {
     <div style={{ background: C.bg, color: C.text, fontFamily: "'Inter',sans-serif", minHeight: '100dvh', overflowX: 'hidden' }}>
       {/* ── হেডার ── */}
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: C.card, borderBottom: `1px solid ${C.border}`, fontSize: 11, fontWeight: 700, gap: 6 }}>
-        <span style={{ color: statusColor, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: '0 1 auto', maxWidth: 62, minWidth: 0 }}>
+        <span style={{ color: statusColor, overflow: 'hidden', wordBreak: 'break-word', lineHeight: 1.2, fontSize: 10, flex: '0 0 64px', maxHeight: 36 }}>
           {L(status.k)}{status.extra ? ` · ${status.extra}` : ''}
         </span>
         <div onClick={() => { setShowSes((v) => !v); haptic('light') }} role="button" aria-label={L('ses.title')}
