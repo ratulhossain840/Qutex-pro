@@ -510,12 +510,34 @@ export const runSignalEngine = (candles, opts = {}) => {
     return null
   }
 
+  // গ্রেড C (ঝুঁকিপূর্ণ): সবচেয়ে নরম — সবচেয়ে বেশি সিগনাল, সবচেয়ে কম ভরসা
+  const opposeStrong = gs.filter(([, g]) => Math.sign(g.net) === -side && Math.abs(g.net) >= 0.55 && g.mult >= 0.7).length
+  const gradeC = () => {
+    if (strongSide < 3 || confidence < 60 || sideStrength < 58) return 'weak'
+    if (opposeStrong > 0) return 'conflict'
+    if (regime === 'range') { if (!rangeOk()) return 'no_confirm' }
+    else if (!trendOk(0.2)) return 'no_confirm'
+    if (blockedByVp) return 'blocked'
+    return null
+  }
+
+  // minGrade: 'A' = শুধু A+, 'B' = A+ ও B+, 'C' = সব (ডিফল্ট)। পুরোনো strictOnly = 'A'
+  const minGrade = opts.minGrade || (opts.strictOnly ? 'A' : 'C')
+  const dirName = side > 0 ? 'CALL' : 'PUT'
   const failA = gradeA()
-  if (!failA) return { ...result, direction: side > 0 ? 'CALL' : 'PUT', grade: 'A' }
-  if (opts.strictOnly) return { ...result, reason: failA, blocked: failA === 'blocked' }
-  const failB = gradeB()
-  if (!failB) return { ...result, direction: side > 0 ? 'CALL' : 'PUT', grade: 'B' }
-  return { ...result, reason: failB, blocked: failB === 'blocked' }
+  if (!failA) return { ...result, direction: dirName, grade: 'A' }
+  let fail = failA
+  if (minGrade !== 'A') {
+    const failB = gradeB()
+    if (!failB) return { ...result, direction: dirName, grade: 'B' }
+    fail = failB
+    if (minGrade === 'C') {
+      const failC = gradeC()
+      if (!failC) return { ...result, direction: dirName, grade: 'C' }
+      fail = failC
+    }
+  }
+  return { ...result, reason: fail, blocked: fail === 'blocked' }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -527,10 +549,10 @@ export function backtestEngine(candles, { maxScans = 400, step = 1, useFrvp = tr
   const n = candles.length
   const startMin = MIN_CANDLES + 5
   const empty = () => ({ signals: 0, wins: 0, losses: 0, ties: 0, winRate: null })
-  if (n < startMin + 5) return { scans: 0, ...empty(), byGrade: { A: empty(), B: empty() } }
+  if (n < startMin + 5) return { scans: 0, ...empty(), byGrade: { A: empty(), B: empty(), C: empty() } }
   const from = Math.max(startMin, n - 1 - maxScans * step)
   const tot = empty()
-  const byGrade = { A: empty(), B: empty() }
+  const byGrade = { A: empty(), B: empty(), C: empty() }
   let scans = 0
   for (let i = from; i < n - 1; i += step) {
     scans++
@@ -547,5 +569,5 @@ export function backtestEngine(candles, { maxScans = 400, step = 1, useFrvp = tr
     }
   }
   const fin = (b) => ({ ...b, winRate: b.wins + b.losses ? b.wins / (b.wins + b.losses) : null })
-  return { scans, ...fin(tot), byGrade: { A: fin(byGrade.A), B: fin(byGrade.B) } }
+  return { scans, ...fin(tot), byGrade: { A: fin(byGrade.A), B: fin(byGrade.B), C: fin(byGrade.C) } }
 }
