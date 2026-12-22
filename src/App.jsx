@@ -23,11 +23,13 @@ import {
   getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
 } from './api'
 import { t, tErr, fmt, LANGS } from './i18n'
+import { sessionStates } from './sessions'
 
 const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
+const APP_BUILD = 'b6-2026-12-22'
 const DAILY_TARGET_PCT = 10
 const LATE_AFTER_SEC = 20 // এন্ট্রি ক্যান্ডেল শুরুর এত সেকেন্ড পরে সিগনাল পেলে "দেরি"
 
@@ -43,6 +45,20 @@ const loadBank = () => {
   if (!b || !Number.isFinite(b.balance)) return freshBank()
   if (b.date !== dhakaDate()) return { ...freshBank(b.balance), level: b.level || 1, lockUntil: b.lockUntil || 0 }
   return b
+}
+
+const BN_D = '০১২৩৪৫৬৭৮৯'
+const durText = (ms, lang) => {
+  const m = Math.max(0, Math.round(ms / 60000)); const h = Math.floor(m / 60); const mm = m % 60
+  const txt = lang === 'bn' ? `${h ? h + 'ঘ ' : ''}${mm}মি` : `${h ? h + 'h ' : ''}${mm}m`
+  return lang === 'bn' ? txt.replace(/\d/g, (d) => BN_D[d]) : txt
+}
+const clockText = (ts, lang) => {
+  const same = new Date(ts).toDateString() === new Date().toDateString()
+  const o = { hour: 'numeric', minute: '2-digit', hour12: true }
+  let x = new Date(ts).toLocaleTimeString(lang === 'bn' ? 'bn-BD' : 'en-US', o)
+  if (!same) x = new Date(ts).toLocaleDateString(lang === 'bn' ? 'bn-BD' : 'en-US', { weekday: 'short' }) + ' ' + x
+  return x
 }
 
 const Btn = ({ children, style, ...p }) => (
@@ -83,6 +99,7 @@ export default function App() {
   const [showRules, setShowRules] = useState(false)
   const [bt, setBt] = useState(null)
   const [needManual, setNeedManual] = useState(false)
+  const [showSes, setShowSes] = useState(false)
 
   const busyRef = useRef(false)
   const checkingRef = useRef(false)
@@ -92,6 +109,7 @@ export default function App() {
 
   const isPremium = me?.status === 'approved'
   const L = (k, v) => t(lang, k, v)
+  const sesStates = useMemo(() => sessionStates(Date.now()), [Math.floor(now / 60000)]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── ভাষা ──
   const setLang = (l) => {
@@ -342,9 +360,20 @@ export default function App() {
     <div style={{ background: C.bg, color: C.text, fontFamily: "'Inter',sans-serif", minHeight: '100dvh', overflowX: 'hidden' }}>
       {/* ── হেডার ── */}
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: C.card, borderBottom: `1px solid ${C.border}`, fontSize: 11, fontWeight: 700, gap: 6 }}>
-        <span style={{ color: statusColor, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, minWidth: 0 }}>
+        <span style={{ color: statusColor, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: '0 1 auto', maxWidth: 62, minWidth: 0 }}>
           {L(status.k)}{status.extra ? ` · ${status.extra}` : ''}
         </span>
+        <div onClick={() => { setShowSes((v) => !v); haptic('light') }} role="button" aria-label={L('ses.title')}
+          style={{ flex: 1, minWidth: 0, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 3, cursor: 'pointer' }}>
+          {sesStates.map((s) => {
+            const col = !s.open ? C.red : s.color === 'gold' ? C.gold : C.green
+            return (
+              <span key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 3, padding: '2px 5px', borderRadius: 6, background: `${col}22`, border: `1px solid ${col}88`, color: col, fontSize: 9, fontWeight: 800, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                <span style={{ width: 6, height: 6, borderRadius: 3, background: col, flexShrink: 0 }} />{L(`ses.${s.id}`)}
+              </span>
+            )
+          })}
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           {isPremium
             ? <span style={{ color: C.gold, fontWeight: 900 }}>💎</span>
@@ -353,6 +382,26 @@ export default function App() {
           <Btn onClick={() => setShowRules(true)} aria-label={L('hdr.rules')} style={{ background: C.panel, border: `1px solid ${C.border}`, color: C.gold, borderRadius: 6, padding: '4px 8px', fontSize: 13 }}>📜</Btn>
         </div>
       </header>
+
+      {showSes && (
+        <div style={{ background: C.card, borderBottom: `1px solid ${C.border}`, padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ fontSize: 11, fontWeight: 800, color: C.gold }}>🕒 {L('ses.title')}</div>
+          {sesStates.map((s) => {
+            const col = !s.open ? C.red : s.color === 'gold' ? C.gold : C.green
+            const left = s.change ? s.change - now : 0
+            return (
+              <div key={s.id} style={{ border: `1px solid ${col}66`, background: `${col}12`, borderRadius: 8, padding: '6px 9px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, fontWeight: 800, color: col }}>
+                  <span>● {L(`ses.${s.id}`)}</span><span>{s.open ? L('ses.on') : L('ses.off')}</span>
+                </div>
+                <div style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>{L(`ses.d.${s.id}`)}</div>
+                {s.change && <div style={{ fontSize: 10.5, color: C.text, marginTop: 2 }}>{L(s.open ? 'ses.endsAt' : 'ses.startsAt', { t: clockText(s.change, lang), d: durText(left, lang) })}</div>}
+              </div>
+            )
+          })}
+          <div style={{ fontSize: 9.5, color: C.muted }}>{L('ses.note')}</div>
+        </div>
+      )}
 
       <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 12px', background: '#0d1117', borderBottom: `1px solid ${C.border}`, fontSize: 10.5, gap: 6 }}>
         <span style={{ color: C.gold, fontWeight: 700 }}>{L('hdr.target', { n: fmt(target) })}</span>
@@ -576,6 +625,15 @@ export default function App() {
 
             <Btn onClick={saveKeys} style={{ padding: 12, borderRadius: 8, background: C.gold, color: '#000', fontWeight: 800, fontSize: 13 }}>{savedMsg ? L('set.saved') : L('common.save')}</Btn>
             <div style={{ fontSize: 10.5, color: C.muted }}>{L('set.privacy')}</div>
+
+            <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4, fontSize: 10.5, color: C.muted, lineHeight: 1.7 }}>
+              <div style={{ color: C.gold, fontWeight: 800 }}>🔧 Debug</div>
+              <div>build: {APP_BUILD}</div>
+              <div>TG ID: {String(window.Telegram?.WebApp?.initDataUnsafe?.user?.id || '—')}</div>
+              <div>server status: <b style={{ color: isPremium ? C.green : C.red }}>{me?.status || '—'}</b> · days left: {me?.daysLeft ?? '—'} · pending: {String(!!me?.pendingPayment)}</div>
+              <div>saved Gemini keys (this device): {loadGeminiKeys().length}</div>
+              <Btn onClick={async () => { const ok = await loadMe(); haptic(ok ? 'success' : 'error') }} style={{ marginTop: 4, padding: '8px 12px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.refresh')} status</Btn>
+            </div>
 
             <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4 }}>
               <div style={{ fontSize: 11, color: C.gold, fontWeight: 800, marginBottom: 6 }}>{L('bt.title')}</div>
