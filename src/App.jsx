@@ -29,13 +29,16 @@ const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
-const APP_BUILD = 'b8-2026-12-23'
-const GEN_SEC = 55 // প্রতি মিনিটের এই সেকেন্ডে সিগনাল জেনারেট (পরের ক্যান্ডেলে এন্ট্রি)
+const APP_BUILD = 'b10-2026-12-23'
+const GEN_SEC = 50 // মিনিটের এই সেকেন্ডে বাটন চাপা/অটো চালু
+const REVEAL_SEC = 54 // এই সেকেন্ডে তাজা ডেটা নিয়ে বিশ্লেষণ → ~৫৫ সেকেন্ডে সিগনাল দেখায়
 const DAILY_TARGET_PCT = 10
 const LATE_AFTER_SEC = 20 // এন্ট্রি ক্যান্ডেল শুরুর এত সেকেন্ড পরে সিগনাল পেলে "দেরি"
 
 // ── দিনের তারিখ (ঢাকা সময়) ──
-const dhakaDate = () => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10)
+// ব্যবহারকারীর নিজের দেশের (ডিভাইসের) তারিখ — ভারত/পাকিস্তান/বাংলাদেশ যেখান থেকেই খুলুক, দিন তার নিজের সময়ে বদলাবে
+const dhakaDate = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10)
+const deviceTz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Etc/UTC' } catch { return 'Etc/UTC' } })()
 
 // ── ব্যালেন্স/স্কোর (রুলস-এর সাথে একই হিসাব) ──
 const freshBank = (balance = START_BALANCE) => ({
@@ -102,13 +105,15 @@ export default function App() {
   const [needManual, setNeedManual] = useState(false)
   const [showSes, setShowSes] = useState(false)
   const [armed, setArmed] = useState(false)
-  const [strictOnly, setStrictOnly] = useState(() => store.get('qx_strict', false) === true)
+  const [lastCall, setLastCall] = useState(() => store.get('qx_last_call', null))
+  const [minGrade, setMinGrade] = useState(() => { const g = store.get('qx_mingrade', null); return g === 'A' || g === 'B' || g === 'C' ? g : store.get('qx_strict', false) === true ? 'A' : 'C' })
 
   const busyRef = useRef(false)
   const checkingRef = useRef(false)
   const bankRef = useRef(bank)
   useEffect(() => { bankRef.current = bank; store.set(KEYS.balance, bank) }, [bank])
   useEffect(() => { store.set('qx_trade', trade) }, [trade])
+  useEffect(() => { store.set('qx_last_call', lastCall) }, [lastCall])
 
   const isPremium = me?.status === 'approved'
   const L = (k, v) => t(lang, k, v)
@@ -182,7 +187,15 @@ export default function App() {
       // তারপর তাজা ডেটায় বিশ্লেষণ (আগে "দেরি হয়ে গেছে" বলে সিগনাল নষ্ট হতো)
       {
         const sec = (Date.now() / 1000) % 60
-        if (sec > LATE_AFTER_SEC - 5) {
+        if (sec >= GEN_SEC && sec < REVEAL_SEC) {
+          // ৫০–৫৪ সেকেন্ড: ৫৪ সেকেন্ড পর্যন্ত অপেক্ষা করে তাজা ডেটা → সিগনাল আসে ~৫৫ সেকেন্ডে
+          const until = Math.floor(Date.now() / 60000) * 60000 + REVEAL_SEC * 1000
+          while (Date.now() < until) {
+            setStatus({ k: 'st.revealIn', extra: `${Math.ceil((until - Date.now()) / 1000) + 1}s` })
+            await new Promise((r) => setTimeout(r, 250))
+          }
+          setStatus({ k: 'st.fetching', extra: '' })
+        } else if (sec > LATE_AFTER_SEC - 5 && sec < GEN_SEC) {
           const until = Date.now() + Math.ceil((60 - sec) * 1000) + 1500
           while (Date.now() < until) {
             setStatus({ k: 'st.waitCandle', extra: `${Math.ceil((until - Date.now()) / 1000)}s` })
@@ -214,6 +227,7 @@ export default function App() {
       if (profit >= (b.dayStart * DAILY_TARGET_PCT) / 100 || -profit >= (b.dayStart * STOP_PCT) / 100) lockUntil = Date.now() + 12 * 3600 * 1000
       return { ...b, balance, win, loss, level, lockUntil }
     })
+    setLastCall((l) => (l && tr && l.entryTime === tr.entryTime ? { ...l, result: outcome } : l))
     setTrade(null)
     setNeedManual(false)
     setStatus({ k: outcome === 'win' ? 'st.win' : outcome === 'loss' ? 'st.loss' : 'st.ready', extra: '' })
@@ -245,7 +259,7 @@ export default function App() {
     if (locked) return
     busyRef.current = true
     setScanning(true)
-    setLate(false); setGhost(null); setSig(null); setBt(null)
+    setLate(false); setBt(null)
     setStatus({ k: 'st.fetching', extra: '' })
     const t0 = Date.now()
     try {
@@ -266,7 +280,7 @@ export default function App() {
       setCandles(closed)
       if (closed.length < MIN_CANDLES) { setStatus({ k: 'st.noSignal', extra: L('why.few') }); return }
 
-      const res = runSignalEngine(closed, { strictOnly, raw: usePre })
+      const res = runSignalEngine(closed, { minGrade, raw: usePre })
       setSig(res)
       setTookMs(Date.now() - t0)
 
@@ -301,11 +315,12 @@ export default function App() {
       const base = baseTrade(b.dayStart)
       const amount = b.level === 1 ? base : recoveryTrade(base, b.level)
       setTrade({ symbol: market.td, name: market.name, dir: res.direction, entryTime: res.entryTime, amount, level: b.level })
+      setLastCall({ dir: res.direction, name: market.name, entryTime: res.entryTime, grade: res.grade || 'A', confidence: res.confidence, result: null })
     } finally {
       busyRef.current = false
       setScanning(false)
     }
-  }, [tdKey, locked, isPremium, me, market, lang, strictOnly]) // eslint-disable-line
+  }, [tdKey, locked, isPremium, me, market, lang, minGrade]) // eslint-disable-line
 
   // ── ৫৫ সেকেন্ডে অটো-জেনারেট (বাটন আগে চাপলে "অস্ত্রসজ্জিত" থাকে) ──
   useEffect(() => {
@@ -349,6 +364,8 @@ export default function App() {
   const secNow = Math.floor(now / 1000) % 60
   const inGenWin = secNow >= GEN_SEC
   const toGen = inGenWin ? 0 : GEN_SEC - secNow
+  const toReveal = Math.max(0, 55 - secNow)
+  const toNext = 60 - secNow
   const entryMs = (sig?.entryTime || 0) * 1000
   const entryLeft = sig?.direction && entryMs ? Math.ceil((entryMs - now) / 1000) : 0
   const base = baseTrade(bank.dayStart)
@@ -467,7 +484,7 @@ export default function App() {
       <div style={{ height: '34vh', minHeight: 230, background: '#0d1117', marginTop: 10 }}>
         <iframe
           key={market.td}
-          src={`https://s.tradingview.com/widgetembed/?symbol=${market.tv}&interval=1&theme=dark&hide_top_toolbar=1&save_image=0`}
+          src={`https://s.tradingview.com/widgetembed/?symbol=${market.tv}&interval=1&theme=dark&hide_top_toolbar=1&save_image=0&timezone=${encodeURIComponent(deviceTz)}`}
           width="100%" height="100%" style={{ border: 'none', display: 'block' }}
           title="chart"
         />
@@ -511,22 +528,35 @@ export default function App() {
           </div>
         ) : (
           <>
-            {/* ── মিনিট কাউন্টডাউন: ৫৫ সেকেন্ডে জেনারেট ── */}
+            {/* ── মিনিট কাউন্টডাউন: ৫০ সেকেন্ডে বাটন, ৫৫ সেকেন্ডে সিগনাল ── */}
             <div style={{ borderRadius: 12, padding: '10px 14px', background: C.card, border: `1px solid ${inGenWin ? C.green : C.gold}66`, textAlign: 'center' }}>
               <div style={{ fontSize: 12.5, fontWeight: 900, color: inGenWin ? C.green : C.gold }}>
-                {inGenWin ? L('clk.go') : L('clk.wait')}
+                {!inGenWin ? L('clk.wait') : secNow < 55 ? L('clk.go') : L('clk.enter')}
               </div>
               <div style={{ fontSize: 30, fontWeight: 900, lineHeight: 1.15, color: inGenWin ? C.green : C.text, fontVariantNumeric: 'tabular-nums' }}>
-                {inGenWin ? 60 - secNow : toGen}<span style={{ fontSize: 12, color: C.muted, fontWeight: 700 }}> {L('clk.sec')}</span>
+                {!inGenWin ? toGen : secNow < 55 ? toReveal : toNext}<span style={{ fontSize: 12, color: C.muted, fontWeight: 700 }}> {L('clk.sec')}</span>
               </div>
               <div style={{ fontSize: 10.5, color: C.muted }}>
-                {inGenWin ? L('clk.close', { s: 60 - secNow }) : L('clk.in', { s: toGen })}
+                {!inGenWin ? L('clk.in', { s: toGen }) : secNow < 55 ? L('clk.reveal', { s: toReveal }) : L('clk.close', { s: toNext })}
               </div>
               <div style={{ height: 4, borderRadius: 2, background: C.panel, marginTop: 7, overflow: 'hidden' }}>
                 <div style={{ width: `${(secNow / 60) * 100}%`, height: '100%', background: inGenWin ? C.green : C.gold, transition: 'width 0.9s linear' }} />
               </div>
               <div style={{ fontSize: 9.5, color: C.muted, marginTop: 6 }}>{L('clk.hint')}</div>
             </div>
+
+            {/* ── আগের সিগনাল (নতুন সিগনাল না আসা পর্যন্ত থাকে) ── */}
+            {lastCall && (
+              <div style={{ borderRadius: 12, padding: '8px 12px', background: C.card, border: `1px solid ${C.border}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 11 }}>
+                <span style={{ color: C.muted, fontWeight: 700 }}>📌 {L('last.title')}</span>
+                <span style={{ fontWeight: 900, color: lastCall.dir === 'CALL' ? C.green : C.red, whiteSpace: 'nowrap' }}>
+                  {lastCall.dir === 'CALL' ? '▲ CALL' : '▼ PUT'} · {lastCall.name} · {new Date(lastCall.entryTime * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}
+                </span>
+                <span style={{ fontWeight: 800, whiteSpace: 'nowrap', color: lastCall.result === 'win' ? C.green : lastCall.result === 'loss' ? C.red : C.gold }}>
+                  {lastCall.result === 'win' ? L('last.win') : lastCall.result === 'loss' ? L('last.loss') : lastCall.result === 'tie' ? L('last.tie') : L('last.pending')}
+                </span>
+              </div>
+            )}
 
             {/* ── সিগনাল কার্ড ── */}
             <div style={{ borderRadius: 14, padding: 16, background: C.card, border: `2px solid ${dir ? sigColor : C.border}`, boxShadow: dir ? `0 0 24px ${sigColor}33` : 'none' }}>
@@ -537,7 +567,7 @@ export default function App() {
               {dir && !late && (
                 <>
                   <div style={{ textAlign: 'center', marginBottom: 8, fontSize: 12, fontWeight: 800, color: entryLeft > 0 ? C.gold : C.green }}>
-                    {entryLeft > 0 ? L('sig.entryIn', { s: entryLeft }) : L('sig.entryNow')}
+                    {entryLeft > 0 ? L('sig.entryIn', { s: entryLeft }) : now > entryMs + 60000 ? L('sig.expired') : L('sig.entryNow')}
                   </div>
                   <div style={{ textAlign: 'center', marginBottom: 8, fontSize: 11, color: C.muted }}>
                     {L('sig.entryCandle', { time: new Date(entryMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) })} · {market.name}
@@ -547,8 +577,8 @@ export default function App() {
                       {L('sig.confidence', { n: sig.confidence })}
                     </span>
                     {sig.grade && (
-                      <div style={{ marginTop: 6, fontSize: 11, fontWeight: 800, color: sig.grade === 'A' ? C.green : C.gold }}>
-                        {L(sig.grade === 'A' ? 'sig.gradeA' : 'sig.gradeB')}
+                      <div style={{ marginTop: 6, fontSize: 11, fontWeight: 800, color: sig.grade === 'A' ? C.green : sig.grade === 'B' ? C.gold : C.red }}>
+                        {L(`sig.grade${sig.grade}`)}
                       </div>
                     )}
                   </div>
@@ -577,11 +607,16 @@ export default function App() {
                     </div>
                     {sig.regime && <div style={{ textAlign: 'center', fontSize: 10, color: C.muted, marginTop: 4 }}>{L(`sig.regime.${sig.regime}`)}{sig.adx ? ` · ADX ${sig.adx}` : ''}</div>}
                   </div>
+                  <div style={{ display: 'flex', justifyContent: 'center', gap: 12, fontSize: 10.5, fontWeight: 800, marginBottom: 6 }}>
+                    <span style={{ color: C.green }}>▲ {L('vote.up')} {sig.votes.filter((x) => x.dir === 'up').length}</span>
+                    <span style={{ color: C.red }}>▼ {L('vote.down')} {sig.votes.filter((x) => x.dir === 'down').length}</span>
+                    <span style={{ color: C.muted }}>▬ {L('vote.NEUTRAL')} {Object.values(sig.breakdown).filter((x) => x === 'NEUTRAL').length + sig.votes.filter((x) => x.dir === 'flat').length}</span>
+                  </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 6px', marginBottom: 6 }}>
                     {Object.entries(sig.breakdown).map(([k, v]) => (
                       <div key={k} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, padding: '5px 7px', borderRadius: 5, background: '#0d1117', gap: 4 }}>
                         <span style={{ color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{k}</span>
-                        <span style={{ color: v === 'BULL' ? C.green : v === 'BEAR' ? C.red : C.muted, fontWeight: 700, whiteSpace: 'nowrap', fontSize: 9 }}>{voteTxt(v)}</span>
+                        <span style={{ color: v === 'BULL' || v === 'weak ↑' ? C.green : v === 'BEAR' || v === 'weak ↓' ? C.red : C.muted, opacity: v === 'BULL' || v === 'BEAR' ? 1 : 0.7, fontWeight: 700, whiteSpace: 'nowrap', fontSize: 9 }}>{v === 'BULL' ? '▲ ' : v === 'BEAR' ? '▼ ' : ''}{voteTxt(v)}</span>
                       </div>
                     ))}
                   </div>
@@ -702,10 +737,18 @@ export default function App() {
               <Btn onClick={async () => { const ok = await loadMe(); haptic(ok ? 'success' : 'error') }} style={{ marginTop: 4, padding: '8px 12px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.refresh')} status</Btn>
             </div>
 
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: C.text, marginTop: 6, cursor: 'pointer' }}>
-              <input type="checkbox" checked={strictOnly} onChange={(e) => { setStrictOnly(e.target.checked); store.set('qx_strict', e.target.checked) }} />
-              {L('set.strict')}
-            </label>
+            <div style={{ marginTop: 6 }}>
+              <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginBottom: 4 }}>{L('set.grade.title')}</div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {['A', 'B', 'C'].map((g) => (
+                  <Btn key={g} onClick={() => { setMinGrade(g); store.set('qx_mingrade', g) }}
+                    style={{ flex: 1, padding: '9px 4px', borderRadius: 8, fontSize: 11, fontWeight: 800, background: minGrade === g ? `${C.green}22` : C.panel, color: minGrade === g ? C.green : C.muted, border: `1px solid ${minGrade === g ? C.green : C.border}` }}>
+                    {L(`set.grade.${g}`)}
+                  </Btn>
+                ))}
+              </div>
+              <div style={{ fontSize: 10, color: C.muted, marginTop: 4, lineHeight: 1.5 }}>{L('set.grade.note')}</div>
+            </div>
 
             <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4 }}>
               <div style={{ fontSize: 11, color: C.gold, fontWeight: 800, marginBottom: 6 }}>{L('bt.title')}</div>
@@ -718,7 +761,7 @@ export default function App() {
                     : L('bt.result', { scans: bt.scans, signals: bt.signals, w: bt.wins, l: bt.losses, r: bt.winRate === null ? L('bt.na') : `${(bt.winRate * 100).toFixed(1)}%` })}
                   {!bt.err && bt.byGrade && (
                     <div style={{ marginTop: 4, color: C.muted }}>
-                      {['A', 'B'].map((g) => L('bt.grade', { g, n: bt.byGrade[g].signals, r: bt.byGrade[g].winRate === null ? L('bt.na') : `${(bt.byGrade[g].winRate * 100).toFixed(1)}%` })).join(' · ')}
+                      {['A', 'B', 'C'].map((g) => L('bt.grade', { g: g + '+', n: bt.byGrade[g].signals, r: bt.byGrade[g].winRate === null ? L('bt.na') : `${(bt.byGrade[g].winRate * 100).toFixed(1)}%` })).join(' · ')}
                     </div>
                   )}
                 </div>
