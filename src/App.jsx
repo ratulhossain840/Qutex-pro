@@ -29,7 +29,7 @@ const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
-const APP_BUILD = 'b10-2026-12-23'
+const APP_BUILD = 'b11-2026-12-23'
 const GEN_SEC = 50 // মিনিটের এই সেকেন্ডে বাটন চাপা/অটো চালু
 const REVEAL_SEC = 54 // এই সেকেন্ডে তাজা ডেটা নিয়ে বিশ্লেষণ → ~৫৫ সেকেন্ডে সিগনাল দেখায়
 const DAILY_TARGET_PCT = 10
@@ -70,6 +70,13 @@ const Btn = ({ children, style, ...p }) => (
 )
 
 export default function App() {
+  // অ্যাপ আবার খুললে/রিফ্রেশ হলে শেষ সিগনাল ও ghost ফিরিয়ে আনা (৩০ মিনিটের মধ্যে, একই পেয়ার)
+  const restoredRef = useRef(null)
+  if (restoredRef.current === null) {
+    const sv = store.get('qx_state', null)
+    restoredRef.current = sv && sv.market === store.get('qx_market', '') && Date.now() - (sv.at || 0) < 30 * 60000 ? sv : {}
+  }
+  const lastMarketRef = useRef(restoredRef.current.market || null)
   const [lang, setLangState] = useState(() => store.get(KEYS.lang, null) || (tgUserLang().startsWith('bn') ? 'bn' : tgUserLang() ? 'en' : 'bn'))
   const [boot, setBoot] = useState('loading') // loading | ok | error
   const [bootErr, setBootErr] = useState('')
@@ -87,12 +94,12 @@ export default function App() {
 
   const [market, setMarket] = useState(() => allMarkets.find((m) => m.td === store.get('qx_market', '')) || allMarkets[0])
   const [candles, setCandles] = useState([])
-  const [sig, setSig] = useState(null)
-  const [ghost, setGhost] = useState(null)
+  const [sig, setSig] = useState(() => (restoredRef.current && restoredRef.current.sig) || null)
+  const [ghost, setGhost] = useState(() => (restoredRef.current && restoredRef.current.ghost) || null)
   const [ghostBusy, setGhostBusy] = useState(false)
   const [status, setStatus] = useState({ k: 'st.ready', extra: '' })
   const [scanning, setScanning] = useState(false)
-  const [tookMs, setTookMs] = useState(0)
+  const [tookMs, setTookMs] = useState(() => (restoredRef.current && restoredRef.current.tookMs) || 0)
   const [late, setLate] = useState(false)
 
   const [bank, setBank] = useState(loadBank)
@@ -114,6 +121,7 @@ export default function App() {
   useEffect(() => { bankRef.current = bank; store.set(KEYS.balance, bank) }, [bank])
   useEffect(() => { store.set('qx_trade', trade) }, [trade])
   useEffect(() => { store.set('qx_last_call', lastCall) }, [lastCall])
+  useEffect(() => { if (sig) store.set('qx_state', { at: Date.now(), market: market.td, sig, ghost, tookMs }) }, [sig, ghost]) // eslint-disable-line
 
   const isPremium = me?.status === 'approved'
   const L = (k, v) => t(lang, k, v)
@@ -183,33 +191,12 @@ export default function App() {
     store.set('qx_market', market.td)
     if (!tdKey || boot !== 'ok') return undefined
     const h = setTimeout(async () => {
-      // মিনিটের ১৫ সেকেন্ড পেরোলে এই ক্যান্ডেলে এন্ট্রি দেরি হয় → পরের ক্যান্ডেল বন্ধ হওয়া পর্যন্ত অপেক্ষা,
-      // তারপর তাজা ডেটায় বিশ্লেষণ (আগে "দেরি হয়ে গেছে" বলে সিগনাল নষ্ট হতো)
-      {
-        const sec = (Date.now() / 1000) % 60
-        if (sec >= GEN_SEC && sec < REVEAL_SEC) {
-          // ৫০–৫৪ সেকেন্ড: ৫৪ সেকেন্ড পর্যন্ত অপেক্ষা করে তাজা ডেটা → সিগনাল আসে ~৫৫ সেকেন্ডে
-          const until = Math.floor(Date.now() / 60000) * 60000 + REVEAL_SEC * 1000
-          while (Date.now() < until) {
-            setStatus({ k: 'st.revealIn', extra: `${Math.ceil((until - Date.now()) / 1000) + 1}s` })
-            await new Promise((r) => setTimeout(r, 250))
-          }
-          setStatus({ k: 'st.fetching', extra: '' })
-        } else if (sec > LATE_AFTER_SEC - 5 && sec < GEN_SEC) {
-          const until = Date.now() + Math.ceil((60 - sec) * 1000) + 1500
-          while (Date.now() < until) {
-            setStatus({ k: 'st.waitCandle', extra: `${Math.ceil((until - Date.now()) / 1000)}s` })
-            await new Promise((r) => setTimeout(r, 500))
-          }
-          setStatus({ k: 'st.fetching', extra: '' })
-        }
-      }
       const r = await fetchCandles(market.td, tdKey, { size: 150 })
       if (!r.ok) return
       const closed = closedCandles(r.candles)
       setCandles(closed)
-      setSig(null); setGhost(null); setLate(false)
-      try { setSig((s) => s || null) } catch { /* ignore */ }
+      // শুধু পেয়ার বদলালে আগের সিগনাল/ghost মুছবে — অ্যাপ আবার খুললে বা রিফ্রেশে নয়
+      if (lastMarketRef.current !== market.td) { setSig(null); setGhost(null); setLate(false); lastMarketRef.current = market.td }
     }, 600)
     return () => clearTimeout(h)
   }, [market, tdKey, boot])
@@ -270,26 +257,57 @@ export default function App() {
         if (fresh.ok) { setMe(fresh); premium = fresh.status === 'approved' }
         if (!premium && (!fresh.ok || fresh.freeLeft <= 0)) { setStatus({ k: 'st.freeLimit', extra: '' }); setShowPay(true); return }
       }
-      const r = await fetchCandles(market.td, tdKey, { size: 150 })
-      if (!r.ok) { setStatus({ k: 'st.error', extra: tErr(lang, r.error) }); return }
-      // মিনিটের ৫০ সেকেন্ডের পরে চলমান ক্যান্ডেল প্রায় শেষ — সেটিকে ধরে বিশ্লেষণ করলে এন্ট্রি হয় ঠিক পরের ক্যান্ডেলে
-      const nowS = Date.now() / 1000
-      const curStart = Math.floor(nowS / 60) * 60
-      const usePre = nowS % 60 >= 50 && candleTime(r.candles[r.candles.length - 1]) === curStart
-      const closed = usePre ? r.candles : closedCandles(r.candles)
-      setCandles(closed)
-      if (closed.length < MIN_CANDLES) { setStatus({ k: 'st.noSignal', extra: L('why.few') }); return }
+      // ── ১) তাজা ক্যান্ডেল আনা + ইঞ্জিন (৫০ সেকেন্ডের পরে চলমান ক্যান্ডেলসহ) ──
+      const fetchAndAnalyse = async () => {
+        const r = await fetchCandles(market.td, tdKey, { size: 150 })
+        if (!r.ok) return { err: r.error }
+        const nowS = Date.now() / 1000
+        const curStart = Math.floor(nowS / 60) * 60
+        const usePre = nowS % 60 >= GEN_SEC && candleTime(r.candles[r.candles.length - 1]) === curStart
+        const closed = usePre ? r.candles : closedCandles(r.candles)
+        if (closed.length < MIN_CANDLES) return { closed, few: true }
+        return { closed, res: runSignalEngine(closed, { minGrade, raw: usePre }) }
+      }
+      const startGhost = (closed, res) => { setGhostBusy(true); return predictNextCandles(loadGeminiKeys(), market.name, closed, res, { lang }) }
+      const lastC = (arr) => parseFloat(arr[arr.length - 1].close)
 
-      const res = runSignalEngine(closed, { minGrade, raw: usePre })
+      setGhost(null) // আগের ক্যান্ডেলের ghost নতুন ডেটার পাশে ভুল দেখাবে — তাই শুধু ghost মোছা (সিগনাল নয়)
+
+      // ── ২) ৫০–৫৪ সেকেন্ডে চাপলে: এখনই Gemini শুরু (আগে ভাগে), সিগনাল দেখাবে ৫৫ সেকেন্ডে ──
+      const sec0 = (Date.now() / 1000) % 60
+      let ghostP = null
+      let earlyLast = null
+      if (sec0 >= GEN_SEC && sec0 < REVEAL_SEC) {
+        const e = await fetchAndAnalyse()
+        if (e.res) { setCandles(e.closed); earlyLast = lastC(e.closed); ghostP = startGhost(e.closed, e.res) }
+        const until = Math.floor(Date.now() / 60000) * 60000 + REVEAL_SEC * 1000
+        while (Date.now() < until) {
+          setStatus({ k: 'st.revealIn', extra: `${Math.ceil((until - Date.now()) / 1000) + 1}s` })
+          await new Promise((r) => setTimeout(r, 250))
+        }
+        setStatus({ k: 'st.fetching', extra: '' })
+      }
+
+      // ── ৩) চূড়ান্ত বিশ্লেষণ (৫৪–৫৫ সেকেন্ডের তাজা ডেটা) ──
+      const f = await fetchAndAnalyse()
+      if (f.err) { setStatus({ k: 'st.error', extra: tErr(lang, f.err) }); setGhostBusy(false); return }
+      setCandles(f.closed)
+      if (f.few) { setStatus({ k: 'st.noSignal', extra: L('why.few') }); setGhostBusy(false); return }
+      const res = f.res
       setSig(res)
       setTookMs(Date.now() - t0)
 
-      // Gemini ghost candle — সিগনাল থাকুক বা না থাকুক সবসময় ব্যাকগ্রাউন্ডে (সিগনাল আটকায় না)
-      setGhostBusy(true)
-      predictNextCandles(loadGeminiKeys(), market.name, closed, res, { lang })
+      // Gemini ghost — আগেই শুরু হয়ে থাকলে সেটিই; না হলে এখন (সিগনাল আটকায় না)
+      if (!ghostP) ghostP = startGhost(f.closed, res)
+      const shift = earlyLast !== null ? lastC(f.closed) - earlyLast : 0 // ৫০→৫৪ সেকেন্ডে দাম সরলে ghost সেই অনুযায়ী সরানো
+      ghostP
         .then((p) => {
-          setGhost(p)
-          if (p.ok && p.agrees === false) haptic('warning')
+          if (!p) return
+          const mv = (c) => ({ open: c.open + shift, high: c.high + shift, low: c.low + shift, close: c.close + shift })
+          const g = shift && p.candle1 ? { ...p, candle1: mv(p.candle1), candle2: mv(p.candle2) } : p
+          const agrees = g.ok && res.direction ? (res.direction === 'CALL') === (g.candle1.close >= g.candle1.open) : g.agrees ?? null
+          setGhost({ ...g, agrees })
+          if (g.ok && agrees === false) haptic('warning')
         })
         .catch(() => {})
         .finally(() => setGhostBusy(false))
