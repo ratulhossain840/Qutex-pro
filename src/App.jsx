@@ -29,7 +29,7 @@ const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
-const APP_BUILD = 'b11-2026-12-23'
+const APP_BUILD = 'b12-2026-12-23'
 const GEN_SEC = 50 // মিনিটের এই সেকেন্ডে বাটন চাপা/অটো চালু
 const REVEAL_SEC = 54 // এই সেকেন্ডে তাজা ডেটা নিয়ে বিশ্লেষণ → ~৫৫ সেকেন্ডে সিগনাল দেখায়
 const DAILY_TARGET_PCT = 10
@@ -117,6 +117,7 @@ export default function App() {
 
   const busyRef = useRef(false)
   const checkingRef = useRef(false)
+  const lastCheckRef = useRef(0)
   const bankRef = useRef(bank)
   useEffect(() => { bankRef.current = bank; store.set(KEYS.balance, bank) }, [bank])
   useEffect(() => { store.set('qx_trade', trade) }, [trade])
@@ -225,6 +226,8 @@ export default function App() {
   useEffect(() => {
     if (!trade || checkingRef.current) return
     if (now < (trade.entryTime + 65) * 1000) return
+    if (now - lastCheckRef.current < 4000) return // প্রতি সেকেন্ডে কল নয় — Twelve Data ক্রেডিট বাঁচাতে ৪ সেকেন্ড অন্তর
+    lastCheckRef.current = now
     if (!tdKey) { setNeedManual(true); return }
     checkingRef.current = true
     ;(async () => {
@@ -529,7 +532,7 @@ export default function App() {
               {!ghost.ok && <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>{L('ghost.engineOnly')}</div>}
               {!ghost.ok && ghost.errors?.length > 0 && (
                 <div style={{ fontSize: 9.5, color: C.muted, marginTop: 3, wordBreak: 'break-word' }}>
-                  {ghost.errors.slice(0, 4).map((e) => `${String(e.model || '').replace('gemini-', '')} #${e.key}: ${e.status}`).join(' · ')}
+                  {ghost.errors.slice(0, 3).map((e) => `${String(e.model || '').replace('gemini-', '')} #${e.key}: ${e.status}${e.status === 'BAD_FORMAT' && e.message ? ` (${String(e.message).slice(0, 70)})` : ''}`).join(' · ')}
                 </div>
               )}
             </div>
@@ -660,7 +663,7 @@ export default function App() {
             {trade && now >= (trade.entryTime + 65) * 1000 && (
               <div style={{ background: C.card, border: `1px solid ${C.gold}55`, borderRadius: 12, padding: 12, textAlign: 'center' }}>
                 <div style={{ fontSize: 12, color: C.gold, fontWeight: 700, marginBottom: 8 }}>{needManual ? L('result.question') : L('result.auto')}</div>
-                {needManual && (
+                {(
                   <div style={{ display: 'flex', gap: 8 }}>
                     <Btn onClick={() => applyResult('win')} style={{ flex: 1, padding: 10, borderRadius: 8, background: C.green, fontWeight: 800 }}>WIN</Btn>
                     <Btn onClick={() => applyResult('loss')} style={{ flex: 1, padding: 10, borderRadius: 8, background: C.red, color: '#fff', fontWeight: 800 }}>LOSS</Btn>
