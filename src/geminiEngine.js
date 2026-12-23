@@ -41,6 +41,7 @@ const CD = { TEMP: 20e3, SLOW: 20e3, QUOTA: 90e3, DAY: 60 * 60e3, DEAD_KEY: 10 *
 
 const cooldown = new Map() // 'KM|kid|model' | 'K|kid' | 'M|model' → মেয়াদ (ms)
 const noThink = new Set()
+const noSchema = new Set() // যেসব মডেল responseSchema মানে না
 let modelCache = { at: 0, list: null }
 let listInflight = false
 let rr = 0
@@ -220,38 +221,64 @@ function classify(status, message = '') {
 // ──────────────────────────────────────────────
 // উত্তর পার্স ও যাচাই
 // ──────────────────────────────────────────────
+const numOf = (v) => {
+  const raw = String(v ?? '')
+  const m = raw.slice(Math.max(raw.lastIndexOf('='), raw.lastIndexOf(':')) + 1).replace(/,/g, '.').match(/-?\d+(?:\.\d+)?/) // "O1=1.07" → 1.07
+  return m ? parseFloat(m[0]) : NaN
+}
+
+// JSON (schema মোড) অথবা পাইপ-লাইন — দুটোই নেয়; মার্কডাউন/লেবেল/অতিরিক্ত লাইন সহ্য করে
+function extractFields(text) {
+  const t = text.replace(/```(?:json)?/gi, '').trim()
+  const jm = t.match(/\{[\s\S]*\}/)
+  if (jm) {
+    try {
+      const o = JSON.parse(jm[0])
+      const g = (k) => numOf(o[k] ?? o[k.toUpperCase()])
+      const f = ['o1', 'h1', 'l1', 'c1', 'h2', 'l2', 'c2'].map(g)
+      if (f.every(Number.isFinite)) return { f, conf: g('confidence'), reason: String(o.reason ?? o.REASON ?? '').trim() }
+    } catch { /* পাইপ-ফরম্যাটে যাও */ }
+  }
+  const lines = t.split('\n').filter((l) => l.includes('|'))
+  lines.sort((a, b) => b.split('|').length - a.split('|').length)
+  const line = lines[0]
+  if (!line) return null
+  const parts = line.replace(/\*\*|`/g, '').split('|').map((x) => x.trim())
+  const f = parts.slice(0, 7).map(numOf)
+  if (parts.length < 7 || !f.every(Number.isFinite)) return null
+  return { f, conf: numOf(parts[7]), reason: parts.slice(8).join(' ').trim() }
+}
+
 function parsePrediction(data, decimals, lastClose, atr) {
   if (data?.promptFeedback?.blockReason) return { error: 'BLOCKED', message: data.promptFeedback.blockReason }
   const cand = data?.candidates?.[0]
   const text = (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim()
   if (!text) return { error: 'EMPTY', message: cand?.finishReason || 'empty' }
 
-  const line = text.split('\n').find((l) => l.includes('|')) || text
-  const parts = line.replace(/```/g, '').trim().split('|')
-  if (parts.length < 9) return { error: 'BAD_FORMAT', message: 'fields=' + parts.length }
+  const snippet = text.replace(/\s+/g, ' ').slice(0, 70)
+  const x = extractFields(text)
+  if (!x) return { error: 'BAD_FORMAT', message: `unparsable :: ${snippet}` }
 
-  const [o1, h1, l1, c1, h2, l2, c2] = parts.slice(0, 7).map((s) => parseFloat(s))
-  const conf = parseInt(parts[7].replace(/[^0-9]/g, ''), 10)
-  const reason = parts.slice(8).join('|').trim()
+  let [, h1, l1, c1, h2, l2, c2] = x.f
+  const o1 = lastClose // candle 1 সবসময় শেষ ক্লোজ থেকে
   const o2 = c1
-  const ok1 = [o1, h1, l1, c1].every(Number.isFinite) && h1 >= Math.max(o1, c1) && l1 <= Math.min(o1, c1)
-  const ok2 = [h2, l2, c2].every(Number.isFinite) && h2 >= Math.max(o2, c2) && l2 <= Math.min(o2, c2)
-  if (!ok1 || !ok2) return { error: 'BAD_FORMAT', message: 'invalid OHLC' }
+  // ছোটখাটো OHLC অসঙ্গতি মেরামত (বাতিল নয়)
+  h1 = Math.max(h1, o1, c1); l1 = Math.min(l1, o1, c1)
+  h2 = Math.max(h2, o2, c2); l2 = Math.min(l2, o2, c2)
 
-  // open অবশ্যই শেষ ক্লোজের কাছে; দাম অবাস্তব দূরে গেলে বাতিল
+  // দাম অবাস্তব দূরে (ভুল স্কেল/দশমিক) হলে বাতিল
   const lim = atr > 0 ? atr * 6 : Infinity
-  if (Math.abs(o1 - lastClose) > lim * 0.5 || Math.abs(c1 - lastClose) > lim || Math.abs(c2 - lastClose) > lim * 1.5) {
-    return { error: 'BAD_FORMAT', message: 'unrealistic' }
+  if (Math.abs(c1 - lastClose) > lim || Math.abs(c2 - lastClose) > lim * 1.5 || Math.abs(h1 - lastClose) > lim * 1.5 || Math.abs(l1 - lastClose) > lim * 1.5) {
+    return { error: 'BAD_FORMAT', message: `unrealistic :: ${snippet}` }
   }
 
   const r = (n) => Number(n.toFixed(decimals))
   return {
     result: {
-      // candle 1-এর open জোর করে শেষ ক্লোজ
-      candle1: { open: r(lastClose), high: r(Math.max(h1, lastClose)), low: r(Math.min(l1, lastClose)), close: r(c1) },
+      candle1: { open: r(o1), high: r(h1), low: r(l1), close: r(c1) },
       candle2: { open: r(c1), high: r(h2), low: r(l2), close: r(c2) },
-      confidence: Number.isFinite(conf) ? Math.min(100, Math.max(0, conf)) : 50,
-      reason: reason || '',
+      confidence: Number.isFinite(x.conf) ? Math.min(100, Math.max(0, Math.round(x.conf))) : 50,
+      reason: x.reason || '',
       ok: true,
     },
   }
@@ -264,7 +291,7 @@ const fx = (v, d) => Number(v).toFixed(d)
 
 const SYSTEM = `You are a strict 1-minute candle predictor for forex and crypto. You see recent closed 1-minute candles and an indicator/volume-profile reading.
 Predict the NEXT TWO consecutive 1-minute candles. Candle 1 is the candle that opens right after the last closed candle (this is the entry candle that gets traded). Candle 2 follows it.
-Output exactly ONE line and nothing else, in this exact format:
+If a JSON response schema is enforced, fill its fields o1,h1,l1,c1,h2,l2,c2,confidence,reason. Otherwise output exactly ONE line and nothing else, in this exact format:
 O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON
 O1 must equal the last known close. H1>=max(O1,C1), L1<=min(O1,C1). Candle 2 opens at C1, so H2>=max(C1,C2) and L2<=min(C1,C2).
 Use the same number of decimals as the input prices. Keep candle sizes realistic relative to the recent ranges.
@@ -292,7 +319,7 @@ Regime: ${engine?.regime || 'n/a'}, strength=${engine?.strength ?? 50}/100, agre
 ${vp}
 
 Write REASON in ${rlang}.
-Respond with exactly one line: O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON`
+Respond with the prediction (JSON fields o1,h1,l1,c1,h2,l2,c2,confidence,reason — or, without a schema, exactly one line O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON).`
 }
 
 // ──────────────────────────────────────────────
@@ -300,8 +327,9 @@ Respond with exactly one line: O1|H1|L1|C1|H2|L2|C2|CONFIDENCE|REASON`
 // ──────────────────────────────────────────────
 async function runOne({ kid, key, model, kIdx }, ctx, signal, ms) {
   const url = `${API_BASE}/models/${model}:generateContent?key=${encodeURIComponent(key)}`
-  const attempt = async (think) => {
+  const attempt = async (think, schema = !noSchema.has(model)) => {
     const body = JSON.parse(JSON.stringify(ctx.baseBody))
+    if (!schema) { delete body.generationConfig.responseMimeType; delete body.generationConfig.responseSchema }
     if (think) {
       // Gemini 3.x: thinkingLevel (lite → minimal, বড় flash → low; 3.8-flash-এ minimal এরর দেয়)
       if (/^gemini-(\d|flash|pro)/.test(model) && !/^gemini-2/.test(model)) body.generationConfig.thinkingConfig = { thinkingLevel: /lite/.test(model) ? 'minimal' : 'low' }
@@ -322,8 +350,11 @@ async function runOne({ kid, key, model, kIdx }, ctx, signal, ms) {
     noThink.add(model)
     r = await attempt(false)
   }
-  // EMPTY (MAX_TOKENS) হলে চিন্তা বন্ধ করে আরেকবার — শুধু সময় থাকলে
-  // (নিচের parse-এর পরে সিদ্ধান্ত হয়, এখানে কিছু করার নেই)
+  // মডেল JSON-schema না মানলে সাধারণ পাইপ-ফরম্যাটে আবার
+  if (!r.ok && r.status === 400 && /schema|mime|response|json/i.test(r.message)) {
+    noSchema.add(model)
+    r = await attempt(!noThink.has(model), false)
+  }
   if (r.status === 'ABORT') return { ok: false, status: 'ABORT', kIdx, model }
 
   if (r.ok) {
@@ -431,7 +462,19 @@ export async function predictNextCandles(keys, market, candles, engine, opts = {
   const baseBody = {
     systemInstruction: { role: 'system', parts: [{ text: SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: buildPrompt({ market, candles, engine, decimals, lastClose, lang }) }] }],
-    generationConfig: { temperature: 0.15, maxOutputTokens: 2048, candidateCount: 1 },
+    generationConfig: {
+      temperature: 0.15, maxOutputTokens: 2048, candidateCount: 1,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          o1: { type: 'NUMBER' }, h1: { type: 'NUMBER' }, l1: { type: 'NUMBER' }, c1: { type: 'NUMBER' },
+          h2: { type: 'NUMBER' }, l2: { type: 'NUMBER' }, c2: { type: 'NUMBER' },
+          confidence: { type: 'INTEGER' }, reason: { type: 'STRING' },
+        },
+        required: ['o1', 'h1', 'l1', 'c1', 'h2', 'l2', 'c2', 'confidence', 'reason'],
+      },
+    },
   }
   const ctx = { baseBody, decimals, lastClose, atr: engine?.atr || 0 }
 
