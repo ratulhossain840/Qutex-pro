@@ -20,6 +20,7 @@ import { predictNextCandles, testGeminiKey, warmUp, cleanKeys } from './geminiEn
 import {
   tgReady, tgUserLang, inTelegram, haptic, openLink, store, KEYS,
   loadGeminiKeys, saveGeminiKeys, loadTwelveKey, saveTwelveKey,
+  loadOtcKey, saveOtcKey, loadOtcList, saveOtcList, clearOtcList, testOtcKey, fetchOtcMarkets, isOtcSymbol,
   getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
 } from './api'
 import { t, tErr, fmt, LANGS } from './i18n'
@@ -29,7 +30,7 @@ const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
-const APP_BUILD = 'b12-2026-12-23'
+const APP_BUILD = 'b13-otc-2026-12-25'
 const GEN_SEC = 50 // মিনিটের এই সেকেন্ডে বাটন চাপা/অটো চালু
 const REVEAL_SEC = 54 // এই সেকেন্ডে তাজা ডেটা নিয়ে বিশ্লেষণ → ~৫৫ সেকেন্ডে সিগনাল দেখায়
 const DAILY_TARGET_PCT = 10
@@ -85,6 +86,13 @@ export default function App() {
   const [me, setMe] = useState(null)
 
   const [tdKey, setTdKey] = useState(loadTwelveKey)
+  const [otcKey, setOtcKey] = useState(loadOtcKey)
+  const [draftOtc, setDraftOtc] = useState('')
+  const [otcTest, setOtcTest] = useState(null)
+  const [otcMarkets, setOtcMarkets] = useState(() => (loadOtcKey() ? loadOtcList().list : []))
+  const marketsAll = useMemo(() => [...allMarkets, ...otcMarkets], [otcMarkets])
+  // যে মার্কেটের জন্য যে key লাগে: OTC → otcharts key, বাকি → Twelve Data key
+  const keyFor = (sym) => (isOtcSymbol(sym) ? otcKey : tdKey)
   const [gKeys, setGKeys] = useState(loadGeminiKeys)
   const [draftG, setDraftG] = useState(() => { const k = loadGeminiKeys(); return [k[0] || '', k[1] || '', k[2] || '', k[3] || ''] })
   const [draftTd, setDraftTd] = useState('')
@@ -92,7 +100,12 @@ export default function App() {
   const [tdTest, setTdTest] = useState(null)
   const [savedMsg, setSavedMsg] = useState(false)
 
-  const [market, setMarket] = useState(() => allMarkets.find((m) => m.td === store.get('qx_market', '')) || allMarkets[0])
+  const [market, setMarket] = useState(() => {
+    const saved = store.get('qx_market', '')
+    const cachedOtc = loadOtcKey() ? loadOtcList().list : []
+    return [...allMarkets, ...cachedOtc].find((m) => m.td === saved) || allMarkets[0]
+  })
+  const activeKey = market.otc ? otcKey : tdKey
   const [candles, setCandles] = useState([])
   const [sig, setSig] = useState(() => (restoredRef.current && restoredRef.current.sig) || null)
   const [ghost, setGhost] = useState(() => (restoredRef.current && restoredRef.current.ghost) || null)
@@ -187,12 +200,20 @@ export default function App() {
     if (bank.lockUntil && bank.lockUntil <= now) setBank((b) => ({ ...b, lockUntil: 0 }))
   }, [now]) // eslint-disable-line
 
+  // ── OTC পেয়ার তালিকা: key থাকলে অ্যাপ খুললে (৬ ঘণ্টার বেশি পুরোনো হলে) নতুন করে আনে ──
+  useEffect(() => {
+    if (!otcKey || boot !== 'ok') return
+    const c = loadOtcList()
+    if (c.list.length && Date.now() - c.at < 6 * 3600 * 1000) return
+    ;(async () => { const r = await fetchOtcMarkets(otcKey); if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list) } })()
+  }, [otcKey, boot])
+
   // ── মার্কেট বদলালে চার্ট লোড (১টি ক্রেডিট) ──
   useEffect(() => {
     store.set('qx_market', market.td)
-    if (!tdKey || boot !== 'ok') return undefined
+    if (!activeKey || boot !== 'ok') return undefined
     const h = setTimeout(async () => {
-      const r = await fetchCandles(market.td, tdKey, { size: 150 })
+      const r = await fetchCandles(market.td, activeKey, { size: 150 })
       if (!r.ok) return
       const closed = closedCandles(r.candles)
       setCandles(closed)
@@ -200,7 +221,7 @@ export default function App() {
       if (lastMarketRef.current !== market.td) { setSig(null); setGhost(null); setLate(false); lastMarketRef.current = market.td }
     }, 600)
     return () => clearTimeout(h)
-  }, [market, tdKey, boot])
+  }, [market, activeKey, boot])
 
   // ── ফলাফল প্রয়োগ ──
   const applyResult = useCallback((outcome) => {
@@ -228,10 +249,10 @@ export default function App() {
     if (now < (trade.entryTime + 65) * 1000) return
     if (now - lastCheckRef.current < 4000) return // প্রতি সেকেন্ডে কল নয় — Twelve Data ক্রেডিট বাঁচাতে ৪ সেকেন্ড অন্তর
     lastCheckRef.current = now
-    if (!tdKey) { setNeedManual(true); return }
+    if (!keyFor(trade.symbol)) { setNeedManual(true); return }
     checkingRef.current = true
     ;(async () => {
-      const r = await fetchCandles(trade.symbol, tdKey, { size: 6 })
+      const r = await fetchCandles(trade.symbol, keyFor(trade.symbol), { size: 6 })
       checkingRef.current = false
       if (!r.ok) { setNeedManual(true); return }
       const c = r.candles.find((x) => candleTime(x) === trade.entryTime)
@@ -240,12 +261,12 @@ export default function App() {
       if (cl === o) applyResult('tie')
       else applyResult((cl > o) === (trade.dir === 'CALL') ? 'win' : 'loss')
     })()
-  }, [now, trade, tdKey, applyResult])
+  }, [now, trade, tdKey, otcKey, applyResult]) // eslint-disable-line
 
   // ── সিগনাল ──
   const generate = useCallback(async () => {
     if (busyRef.current) return
-    if (!tdKey) { setShowSettings(true); setStatus({ k: 'st.needKey', extra: '' }); return }
+    if (!activeKey) { setShowSettings(true); setStatus({ k: market.otc ? 'st.needOtcKey' : 'st.needKey', extra: '' }); return }
     if (locked) return
     busyRef.current = true
     setScanning(true)
@@ -262,7 +283,7 @@ export default function App() {
       }
       // ── ১) তাজা ক্যান্ডেল আনা + ইঞ্জিন (৫০ সেকেন্ডের পরে চলমান ক্যান্ডেলসহ) ──
       const fetchAndAnalyse = async () => {
-        const r = await fetchCandles(market.td, tdKey, { size: 150 })
+        const r = await fetchCandles(market.td, activeKey, { size: 150 })
         if (!r.ok) return { err: r.error }
         const nowS = Date.now() / 1000
         const curStart = Math.floor(nowS / 60) * 60
@@ -341,7 +362,7 @@ export default function App() {
       busyRef.current = false
       setScanning(false)
     }
-  }, [tdKey, locked, isPremium, me, market, lang, minGrade]) // eslint-disable-line
+  }, [activeKey, locked, isPremium, me, market, lang, minGrade]) // eslint-disable-line
 
   // ── ৫৫ সেকেন্ডে অটো-জেনারেট (বাটন আগে চাপলে "অস্ত্রসজ্জিত" থাকে) ──
   useEffect(() => {
@@ -355,11 +376,32 @@ export default function App() {
     const typed = draftG.map((x) => x.trim()).filter(Boolean).length
     if (typed > g.length) { setGTest((x) => ({ ...x, 0: { ok: false, status: 'format' } })); haptic('error') }
     if (draftTd.trim()) { saveTwelveKey(draftTd.trim()); setTdKey(draftTd.trim()); setDraftTd('') }
+    if (draftOtc.trim()) { const k = draftOtc.trim(); saveOtcKey(k); setOtcKey(k); setDraftOtc(''); clearOtcList(); loadOtcPairs(k) }
     warmUp(g)
     setSavedMsg(true); setTimeout(() => setSavedMsg(false), 1800)
     haptic('success')
   }
   const delTd = () => { if (window.confirm(L('set.deleteConfirm'))) { saveTwelveKey(''); setTdKey(''); setTdTest(null); setCandles([]) } }
+  // OTC পেয়ার তালিকা আনা (নাম অটো ড্রপডাউনে আসে)
+  const loadOtcPairs = async (key) => {
+    const r = await fetchOtcMarkets(key)
+    if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list); return r }
+    return r
+  }
+  const delOtc = () => {
+    if (!window.confirm(L('set.deleteConfirm'))) return
+    saveOtcKey(''); setOtcKey(''); setOtcTest(null); clearOtcList(); setOtcMarkets([])
+    if (market.otc) setMarket(allMarkets[0])
+  }
+  const testOtc = async () => {
+    const k = draftOtc.trim() || otcKey
+    setOtcTest({ busy: true })
+    const r = await testOtcKey(k)
+    if (r.ok) {
+      const pr = await loadOtcPairs(k)
+      setOtcTest({ ...r, pairs: pr.ok ? pr.list.length : null, pairErr: pr.ok ? '' : pr.error })
+    } else setOtcTest(r)
+  }
   const testG = async (i) => {
     const k = draftG[i].trim()
     if (!k) return
@@ -373,9 +415,9 @@ export default function App() {
     setTdTest(await testTwelveKey(k))
   }
   const runBacktest = async () => {
-    if (!tdKey) return
+    if (!activeKey) return
     setBt({ busy: true })
-    const r = await fetchCandles(market.td, tdKey, { size: 700 })
+    const r = await fetchCandles(market.td, activeKey, { size: market.otc ? 500 : 700 })
     if (!r.ok) { setBt({ err: r.error }); return }
     const closed = closedCandles(r.candles)
     setTimeout(() => setBt({ ...backtestEngine(closed, { maxScans: 500 }), n: closed.length }), 30)
@@ -398,7 +440,7 @@ export default function App() {
   const frvp = sig?.frvp || null
   const voteTxt = (v) => (v === 'BULL' ? L('vote.BULL') : v === 'BEAR' ? L('vote.BEAR') : v === 'NEUTRAL' ? L('vote.NEUTRAL') : v === 'weak ↑' ? L('vote.weakUp') : L('vote.weakDown'))
   const predicted = ghost ? [ghost.candle1, ghost.candle2] : null
-  const cats = useMemo(() => ['Major', 'Cross', 'Exotic', 'Crypto'], [])
+  const cats = useMemo(() => ['Major', 'Cross', 'Exotic', 'Crypto', ...(otcMarkets.length ? ['OTC'] : [])], [otcMarkets])
 
   // ── স্ক্রিন: লোড / এরর ──
   if (boot === 'loading') {
@@ -501,15 +543,21 @@ export default function App() {
         <Btn onClick={() => { if (window.confirm(L('score.resetConfirm'))) setBank((b) => ({ ...freshBank(b.balance), level: 1 })) }} style={{ padding: '0 10px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.muted, fontSize: 13 }}>↺</Btn>
       </div>
 
-      {/* ── TradingView লাইভ চার্ট (আসল ক্যান্ডেল) ── */}
-      <div style={{ height: '34vh', minHeight: 230, background: '#0d1117', marginTop: 10 }}>
-        <iframe
-          key={market.td}
-          src={`https://s.tradingview.com/widgetembed/?symbol=${market.tv}&interval=1&theme=dark&hide_top_toolbar=1&save_image=0&timezone=${encodeURIComponent(deviceTz)}`}
-          width="100%" height="100%" style={{ border: 'none', display: 'block' }}
-          title="chart"
-        />
-      </div>
+      {/* ── TradingView লাইভ চার্ট (আসল ক্যান্ডেল) — OTC-তে TradingView নেই, নিচের চার্টে দেখুন ── */}
+      {market.otc ? (
+        <div style={{ margin: '10px 12px 0', padding: '10px 12px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.muted, fontSize: 11.5, lineHeight: 1.6 }}>
+          {L('otc.chartNote')}
+        </div>
+      ) : (
+        <div style={{ height: '34vh', minHeight: 230, background: '#0d1117', marginTop: 10 }}>
+          <iframe
+            key={market.td}
+            src={`https://s.tradingview.com/widgetembed/?symbol=${market.tv}&interval=1&theme=dark&hide_top_toolbar=1&save_image=0&timezone=${encodeURIComponent(deviceTz)}`}
+            width="100%" height="100%" style={{ border: 'none', display: 'block' }}
+            title="chart"
+          />
+        </div>
+      )}
 
       {/* ── Ghost + FRVP চার্ট ── */}
       <div style={{ padding: '10px 12px 0' }}>
@@ -673,17 +721,17 @@ export default function App() {
             )}
 
             {/* ── মার্কেট ও বাটন ── */}
-            <select value={market.td} onChange={(e) => setMarket(allMarkets.find((m) => m.td === e.target.value) || allMarkets[0])}
+            <select value={market.td} onChange={(e) => setMarket(marketsAll.find((m) => m.td === e.target.value) || allMarkets[0])}
               style={{ padding: '11px 12px', borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 12 }}>
               {cats.map((cat) => (
                 <optgroup key={cat} label={L(`cat.${cat}`)}>
-                  {allMarkets.filter((m) => m.cat === cat).map((m) => <option key={m.td} value={m.td}>{m.name}</option>)}
+                  {marketsAll.filter((m) => m.cat === cat).map((m) => <option key={m.td} value={m.td}>{m.name}</option>)}
                 </optgroup>
               ))}
             </select>
 
             <div style={{ display: 'flex', gap: 8 }}>
-              <Btn onClick={() => { if (!tdKey) return; if (secNow >= GEN_SEC) generate(); else setArmed((v) => !v) }} disabled={scanning || !tdKey} style={{ flex: 2, padding: 14, borderRadius: 8, fontWeight: 800, fontSize: 13, background: scanning ? C.panel : armed ? C.gold : C.green, color: scanning ? C.muted : '#000', opacity: tdKey ? 1 : 0.5 }}>
+              <Btn onClick={() => { if (!activeKey) return; if (secNow >= GEN_SEC) generate(); else setArmed((v) => !v) }} disabled={scanning || !activeKey} style={{ flex: 2, padding: 14, borderRadius: 8, fontWeight: 800, fontSize: 13, background: scanning ? C.panel : armed ? C.gold : C.green, color: scanning ? C.muted : '#000', opacity: activeKey ? 1 : 0.5 }}>
                 {scanning ? L('sig.scanning') : armed ? L('sig.armed', { s: toGen }) : L('sig.generate')}
               </Btn>
               <Btn onClick={() => setShowSettings((s) => !s)} style={{ flex: 1, padding: 14, borderRadius: 8, background: C.panel, color: C.blue, fontWeight: 700, fontSize: 13, border: `1px solid ${C.border}` }}>⚙️</Btn>
@@ -746,6 +794,29 @@ export default function App() {
             {tdTest?.busy && <div style={{ fontSize: 11, color: C.muted }}>⏳</div>}
             <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.td.hint')}</div>
 
+            <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginTop: 6 }}>{L('set.otc.title')}</div>
+            {otcKey && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ color: C.green, fontSize: 12, fontWeight: 700 }}>{L('set.td.saved', { k: otcKey.slice(-5) })}</span>
+                <Btn onClick={delOtc} style={{ padding: '4px 10px', borderRadius: 6, background: 'transparent', border: `1px solid ${C.red}`, color: C.red, fontSize: 10 }}>{L('common.delete')}</Btn>
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input type="password" value={draftOtc} autoComplete="off" onChange={(e) => setDraftOtc(e.target.value)} placeholder={L('set.otc.placeholder')}
+                style={{ flex: 1, minWidth: 0, padding: '10px', borderRadius: 8, background: '#0d1117', color: C.text, border: `1px solid ${C.border}`, fontSize: 12, outline: 'none' }} />
+              <Btn onClick={testOtc} disabled={!draftOtc.trim() && !otcKey} style={{ padding: '9px 10px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.test')}</Btn>
+            </div>
+            {otcTest && !otcTest.busy && (
+              <div style={{ fontSize: 11, color: otcTest.ok ? C.green : C.red }}>
+                {otcTest.ok ? L('set.otc.valid', { p: otcTest.plan || '—' }) : tErr(lang, otcTest.error)}
+                {otcTest.ok && otcTest.quota != null && <div style={{ color: C.muted }}>{L('set.otc.usage', { u: otcTest.used ?? 0, l: otcTest.quota, r: otcTest.remaining ?? 0 })}</div>}
+                {otcTest.ok && otcTest.pairs != null && <div style={{ color: C.muted }}>{L('set.otc.pairs', { n: otcTest.pairs })}</div>}
+                {otcTest.ok && otcTest.pairErr && <div style={{ color: C.red }}>{tErr(lang, otcTest.pairErr)}</div>}
+              </div>
+            )}
+            {otcTest?.busy && <div style={{ fontSize: 11, color: C.muted }}>⏳</div>}
+            <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.otc.hint')}</div>
+
             <Btn onClick={saveKeys} style={{ padding: 12, borderRadius: 8, background: C.gold, color: '#000', fontWeight: 800, fontSize: 13 }}>{savedMsg ? L('set.saved') : L('common.save')}</Btn>
             <div style={{ fontSize: 10.5, color: C.muted }}>{L('set.privacy')}</div>
 
@@ -773,7 +844,7 @@ export default function App() {
 
             <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 10, marginTop: 4 }}>
               <div style={{ fontSize: 11, color: C.gold, fontWeight: 800, marginBottom: 6 }}>{L('bt.title')}</div>
-              <Btn onClick={runBacktest} disabled={!tdKey || bt?.busy} style={{ width: '100%', padding: 11, borderRadius: 8, background: C.panel, color: C.blue, fontWeight: 800, fontSize: 12, border: `1px solid ${C.border}` }}>
+              <Btn onClick={runBacktest} disabled={!activeKey || bt?.busy} style={{ width: '100%', padding: 11, borderRadius: 8, background: C.panel, color: C.blue, fontWeight: 800, fontSize: 12, border: `1px solid ${C.border}` }}>
                 {bt?.busy ? L('bt.running') : `${L('bt.run')} · ${market.name}`}
               </Btn>
               {bt && !bt.busy && (
