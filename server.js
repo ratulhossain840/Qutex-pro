@@ -1,3 +1,5 @@
+// FILE: server.js
+// PATH: server.js (প্রজেক্টের রুটে)
 // ══════════════════════════════════════════════════════════════════
 //  QUTEX PRO — BACKEND v3
 //  • টেলিগ্রাম initData যাচাই (HMAC) — ফেক ইউজার/অ্যাডমিন আটকায়
@@ -353,6 +355,113 @@ app.post('/api/promo', ipLimiter, auth, (req, res) => {
     priceUsdt: valid && CFG.promoPriceUsdt > 0 ? CFG.promoPriceUsdt : CFG.priceUsdt,
   })
 })
+
+// ── OTC ডেটা প্রক্সি (otcharts.com — Quotex OTC) ──────────────────
+// ইউজারের নিজের otcharts key প্রতিটি রিকোয়েস্টের হেডারে (x-otc-key) আসে।
+// key সার্ভারে সেভ বা লগ হয় না; শুধু otcharts-এ পাঠিয়ে ফেলা হয়।
+const OTC_BASE = (env.OTC_BASE_URL || 'https://otcharts.com').replace(/\/+$/, '')
+const OTC_VENUE = 'quotex'
+const otcLimiter = makeLimiter({ windowMs: 60000, max: 90, keyFn: (req) => 'otc:' + req.uid })
+const otcCache = new Map() // keyHash|path → { t, data }
+setInterval(() => {
+  const n = Date.now()
+  for (const [k, v] of otcCache) if (n - v.t > 120000) otcCache.delete(k)
+}, 60000).unref()
+
+const otcKeyOf = (req) => {
+  const k = String(req.get('x-otc-key') || '').trim()
+  return /^[A-Za-z0-9_\-]{16,200}$/.test(k) ? k : ''
+}
+const otcErr = (status) => {
+  if (status === 401) return 'otc_key'
+  if (status === 402 || status === 403) return 'otc_plan'
+  if (status === 404 || status === 400 || status === 422) return 'otc_symbol'
+  if (status === 429) return 'otc_quota'
+  if (status === 503) return 'otc_busy'
+  return 'otc_error'
+}
+async function otcGet(key, path, params, ttlMs) {
+  const qs = new URLSearchParams(params || {}).toString()
+  const url = `${OTC_BASE}${path}${qs ? '?' + qs : ''}`
+  const ck = crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) + '|' + url
+  const hit = ttlMs > 0 ? otcCache.get(ck) : null
+  if (hit && Date.now() - hit.t < ttlMs) return { ok: true, data: hit.data, cached: true }
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 9000)
+  try {
+    const r = await fetch(url, {
+      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'User-Agent': 'qutex-pro/3' },
+      signal: ctrl.signal,
+    })
+    let data = null
+    try { data = await r.json() } catch { data = null }
+    if (!r.ok) return { ok: false, error: otcErr(r.status), httpStatus: r.status, message: String(data?.error || '').slice(0, 200) }
+    if (ttlMs > 0) otcCache.set(ck, { t: Date.now(), data })
+    return { ok: true, data }
+  } catch (e) {
+    return { ok: false, error: e?.name === 'AbortError' ? 'timeout' : 'network' }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+const num2 = (v) => { const n = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(n) ? n : null }
+
+// key যাচাই — usage কল ফ্রি (কোটা খরচ হয় না)
+app.post('/api/otc/test', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  const key = otcKeyOf(req)
+  if (!key) return res.json({ ok: false, error: 'otc_nokey' })
+  const r = await otcGet(key, '/v1/usage', null, 0)
+  if (!r.ok) return res.json(r)
+  const d = r.data || {}
+  const rq = d.requests || {}
+  res.json({
+    ok: true,
+    plan: String(d.planName || d.plan || ''),
+    used: num2(rq.used), quota: num2(rq.quota), remaining: num2(rq.remaining),
+    per: String(rq.per || 'day'),
+  })
+}))
+
+// OTC পেয়ার তালিকা (নাম অটো)
+app.post('/api/otc/symbols', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  const key = otcKeyOf(req)
+  if (!key) return res.json({ ok: false, error: 'otc_nokey' })
+  const r = await otcGet(key, '/v1/symbols', { venue: OTC_VENUE }, 5 * 60000)
+  if (!r.ok) return res.json(r)
+  const list = (Array.isArray(r.data?.symbols) ? r.data.symbols : [])
+    .filter((i) => i && i.symbol)
+    .map((i) => ({
+      symbol: String(i.symbol).slice(0, 40),
+      name: String(i.name || i.symbol).slice(0, 40),
+      payout: num2(i.payout),
+      open: i.open === false ? false : true,
+      isOtc: i.isOtc === false ? false : true,
+    }))
+  res.json({ ok: true, symbols: list })
+}))
+
+// OTC ক্যান্ডেল (পুরোনো → নতুন, UTC সেকেন্ড)
+app.post('/api/otc/candles', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  const key = otcKeyOf(req)
+  if (!key) return res.json({ ok: false, error: 'otc_nokey' })
+  const symbol = String(req.body?.symbol || '').trim()
+  if (!/^[A-Za-z0-9_#./\-]{2,32}$/.test(symbol)) return res.json({ ok: false, error: 'otc_symbol' })
+  const limit = Math.min(500, Math.max(1, Math.floor(num2(req.body?.limit) || 150)))
+  // ছোট ক্যাশ: একই ক্যান্ডেল দ্বিতীয়বার চাইলে কোটা খরচ হয় না
+  const r = await otcGet(key, '/v1/candles', { venue: OTC_VENUE, symbol, tf: 60, limit }, 4000)
+  if (!r.ok) return res.json(r)
+  const raw = Array.isArray(r.data?.candles) ? r.data.candles : []
+  const candles = []
+  for (const c of raw) {
+    let t = num2(c?.time)
+    const o = num2(c?.open), h = num2(c?.high), l = num2(c?.low), cl = num2(c?.close)
+    if (t === null || o === null || h === null || l === null || cl === null) continue
+    if (t > 1e12) t = Math.floor(t / 1000) // মিলিসেকেন্ড হলে সেকেন্ড
+    candles.push({ time: Math.floor(t), open: o, high: h, low: l, close: cl })
+  }
+  candles.sort((a, b) => a.time - b.time)
+  res.json({ ok: true, candles })
+}))
 
 // ── USDT অন-চেইন যাচাই (BSC) ─────────────────────────────────────
 async function verifyUsdt(txHash, expectUsdt) {
