@@ -284,7 +284,7 @@ export default function App() {
       // ── ১) তাজা ক্যান্ডেল আনা + ইঞ্জিন (৫০ সেকেন্ডের পরে চলমান ক্যান্ডেলসহ) ──
       const fetchAndAnalyse = async () => {
         const r = await fetchCandles(market.td, activeKey, { size: 150 })
-        if (!r.ok) return { err: r.error }
+        if (!r.ok) return { err: r.error, msg: r.message }
         const nowS = Date.now() / 1000
         const curStart = Math.floor(nowS / 60) * 60
         const usePre = nowS % 60 >= GEN_SEC && candleTime(r.candles[r.candles.length - 1]) === curStart
@@ -314,7 +314,7 @@ export default function App() {
 
       // ── ৩) চূড়ান্ত বিশ্লেষণ (৫৪–৫৫ সেকেন্ডের তাজা ডেটা) ──
       const f = await fetchAndAnalyse()
-      if (f.err) { setStatus({ k: 'st.error', extra: tErr(lang, f.err) }); setGhostBusy(false); return }
+      if (f.err) { setStatus({ k: 'st.error', extra: tErr(lang, f.err) + (f.msg ? ' · ' + String(f.msg).slice(0, 90) : '') }); setGhostBusy(false); return }
       setCandles(f.closed)
       if (f.few) { setStatus({ k: 'st.noSignal', extra: L('why.few') }); setGhostBusy(false); return }
       const res = f.res
@@ -399,7 +399,7 @@ export default function App() {
     const r = await testOtcKey(k)
     if (r.ok) {
       const pr = await loadOtcPairs(k)
-      setOtcTest({ ...r, pairs: pr.ok ? pr.list.length : null, pairErr: pr.ok ? '' : pr.error })
+      setOtcTest({ ...r, pairs: pr.ok ? pr.list.length : null, pairErr: pr.ok ? '' : pr.error, pairMsg: pr.ok ? '' : `${pr.httpStatus || ''} ${pr.message || ''}` })
     } else setOtcTest(r)
   }
   const testG = async (i) => {
@@ -809,9 +809,10 @@ export default function App() {
             {otcTest && !otcTest.busy && (
               <div style={{ fontSize: 11, color: otcTest.ok ? C.green : C.red }}>
                 {otcTest.ok ? L('set.otc.valid', { p: otcTest.plan || '—' }) : tErr(lang, otcTest.error)}
+                {!otcTest.ok && (otcTest.httpStatus || otcTest.message) && <div style={{ color: C.muted, fontSize: 10.5, wordBreak: 'break-word' }}>🔎 {otcTest.httpStatus || ''} {otcTest.message || ''}</div>}
                 {otcTest.ok && otcTest.quota != null && <div style={{ color: C.muted }}>{L('set.otc.usage', { u: otcTest.used ?? 0, l: otcTest.quota, r: otcTest.remaining ?? 0 })}</div>}
                 {otcTest.ok && otcTest.pairs != null && <div style={{ color: C.muted }}>{L('set.otc.pairs', { n: otcTest.pairs })}</div>}
-                {otcTest.ok && otcTest.pairErr && <div style={{ color: C.red }}>{tErr(lang, otcTest.pairErr)}</div>}
+                {otcTest.ok && otcTest.pairErr && <div style={{ color: C.red }}>{tErr(lang, otcTest.pairErr)}<div style={{ color: C.muted, fontSize: 10.5, wordBreak: 'break-word' }}>🔎 {otcTest.pairMsg}</div></div>}
               </div>
             )}
             {otcTest?.busy && <div style={{ fontSize: 11, color: C.muted }}>⏳</div>}
