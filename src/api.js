@@ -193,7 +193,7 @@ export async function fetchOtcCandles(symbol, { size = 150 } = {}) {
   if (!key) return { ok: false, error: 'otc_nokey' }
   const sym = String(symbol).slice(OTC_PREFIX.length)
   const r = await call('/api/otc/candles', { symbol: sym, limit: Math.min(500, size) }, { headers: otcHeaders(key), timeout: 15000 })
-  if (!r.ok) return { ok: false, error: r.error || 'otc_error', message: r.message || '' }
+  if (!r.ok) return { ok: false, error: r.error || 'otc_error', message: r.message || '', httpStatus: r.httpStatus }
   const out = []
   for (const c of r.candles || []) {
     const t = Number(c.time)
@@ -209,7 +209,7 @@ export async function fetchOtcCandles(symbol, { size = 150 } = {}) {
 export async function testOtcKey(key) {
   if (!String(key || '').trim()) return { ok: false, error: 'otc_nokey' }
   const r = await call('/api/otc/test', {}, { headers: otcHeaders(key), timeout: 20000 })
-  return r.ok ? r : { ok: false, error: r.error || 'otc_error' }
+  return r.ok ? r : { ok: false, error: r.error || 'otc_error', message: r.message || '', httpStatus: r.httpStatus }
 }
 
 // OTC পেয়ারের তালিকা → ড্রপডাউনের মার্কেট অবজেক্ট (নাম অটো, শুধু খোলা পেয়ার)
@@ -217,7 +217,7 @@ export async function fetchOtcMarkets(key) {
   const k = key || loadOtcKey()
   if (!k) return { ok: false, error: 'otc_nokey' }
   const r = await call('/api/otc/symbols', {}, { headers: otcHeaders(k), timeout: 20000 })
-  if (!r.ok) return { ok: false, error: r.error || 'otc_error' }
+  if (!r.ok) return { ok: false, error: r.error || 'otc_error', message: r.message || '', httpStatus: r.httpStatus }
   const list = (r.symbols || [])
     .filter((i) => i && i.isOtc !== false && i.open !== false)
     .map((i) => {
