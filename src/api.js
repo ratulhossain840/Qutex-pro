@@ -60,7 +60,7 @@ export const store = {
   del(k) { try { localStorage.removeItem(k) } catch { /* ignore */ } },
 }
 
-export const KEYS = { gemini: 'qx_gemini_keys', twelve: 'qx_twelve_key', lang: 'qx_lang', balance: 'qx_rules_v2' }
+export const KEYS = { gemini: 'qx_gemini_keys', twelve: 'qx_twelve_key', otc: 'qx_otc_key', otcList: 'qx_otc_list', lang: 'qx_lang', balance: 'qx_rules_v2' }
 
 export const loadGeminiKeys = () => {
   const a = store.get(KEYS.gemini, [])
@@ -69,17 +69,26 @@ export const loadGeminiKeys = () => {
 export const saveGeminiKeys = (arr) => store.set(KEYS.gemini, (arr || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 4))
 export const loadTwelveKey = () => String(store.get(KEYS.twelve, '') || '')
 export const saveTwelveKey = (k) => store.set(KEYS.twelve, String(k || '').trim())
+export const loadOtcKey = () => String(store.get(KEYS.otc, '') || '')
+export const saveOtcKey = (k) => store.set(KEYS.otc, String(k || '').trim())
+// OTC পেয়ার তালিকার ক্যাশ (৬ ঘণ্টা) — প্রতিবার অ্যাপ খুললে কোটা খরচ না করতে
+export const loadOtcList = () => {
+  const v = store.get(KEYS.otcList, null)
+  return v && Array.isArray(v.list) ? v : { at: 0, list: [] }
+}
+export const saveOtcList = (list) => store.set(KEYS.otcList, { at: Date.now(), list })
+export const clearOtcList = () => store.del(KEYS.otcList)
 
 // ── ব্যাকএন্ড কল ─────────────────────────────────────────
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-async function once(method, path, body, ms) {
+async function once(method, path, body, ms, extra) {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), ms)
   try {
     const res = await fetch(BACKEND + path, {
       method,
-      headers: { 'Content-Type': 'application/json', 'x-telegram-init-data': initData() },
+      headers: { 'Content-Type': 'application/json', 'x-telegram-init-data': initData(), ...(extra || {}) },
       body: method === 'GET' ? undefined : JSON.stringify(body || {}),
       signal: ctrl.signal,
     })
@@ -94,12 +103,12 @@ async function once(method, path, body, ms) {
 }
 
 // Render ফ্রি প্ল্যান ঘুমিয়ে থাকলে প্রথম কল ধীর (~১ মিনিট) → বড় টাইমআউট + ১ বার পুনরায় চেষ্টা
-export async function call(path, body, { method = 'POST', timeout = 20000, retry = true } = {}) {
+export async function call(path, body, { method = 'POST', timeout = 20000, retry = true, headers } = {}) {
   if (!BACKEND) return { ok: false, error: 'no_backend', status: 0 }
-  let r = await once(method, path, body, timeout)
+  let r = await once(method, path, body, timeout, headers)
   if (retry && (r.status === 0 || r.status === 502 || r.status === 503 || r.status === 504)) {
     await sleep(1500)
-    r = await once(method, path, body, Math.max(timeout, 30000))
+    r = await once(method, path, body, Math.max(timeout, 30000), headers)
   }
   if (r.status === 0) return { ok: false, error: r.aborted ? 'timeout' : 'network', status: 0 }
   const d = r.data && typeof r.data === 'object' ? r.data : {}
@@ -161,6 +170,7 @@ async function tdGet(path, ms = 6000) {
  * ইঞ্জিনের closedCandles() সেটা বাদ দেয়।
  */
 export async function fetchCandles(symbol, apikey, { interval = '1min', size = 150 } = {}) {
+  if (isOtcSymbol(symbol)) return fetchOtcCandles(symbol, { size })
   if (!apikey) return { ok: false, error: 'td_nokey' }
   const q = `/time_series?symbol=${encodeURIComponent(symbol)}&interval=${interval}&outputsize=${size}&timezone=UTC&order=ASC&apikey=${encodeURIComponent(apikey)}`
   const r = await tdGet(q, 6000)
@@ -170,6 +180,58 @@ export async function fetchCandles(symbol, apikey, { interval = '1min', size = 1
   const values = d.values.filter((v) => v && v.datetime && v.open != null)
   if (values.length > 1 && values[0].datetime > values[values.length - 1].datetime) values.reverse()
   return { ok: true, candles: values }
+}
+
+// ── OTC (Quotex OTC — otcharts.com, ইউজারের নিজের key) ───────────
+// key শুধু এই ডিভাইসে থাকে; প্রতিটি কলে হেডারে যায়, সার্ভার সেভ করে না।
+export const OTC_PREFIX = 'otc:'
+export const isOtcSymbol = (s) => typeof s === 'string' && s.startsWith(OTC_PREFIX)
+const otcHeaders = (key) => ({ 'x-otc-key': String(key || '').trim() })
+
+export async function fetchOtcCandles(symbol, { size = 150 } = {}) {
+  const key = loadOtcKey()
+  if (!key) return { ok: false, error: 'otc_nokey' }
+  const sym = String(symbol).slice(OTC_PREFIX.length)
+  const r = await call('/api/otc/candles', { symbol: sym, limit: Math.min(500, size) }, { headers: otcHeaders(key), timeout: 15000 })
+  if (!r.ok) return { ok: false, error: r.error || 'otc_error', message: r.message || '' }
+  const out = []
+  for (const c of r.candles || []) {
+    const t = Number(c.time)
+    if (!Number.isFinite(t)) continue
+    // time = ওপেনিং সেকেন্ড (UTC); datetime = টুইলভ ডেটার ফরম্যাটে (UTC)
+    out.push({ time: t, datetime: new Date(t * 1000).toISOString().slice(0, 19).replace('T', ' '), open: c.open, high: c.high, low: c.low, close: c.close })
+  }
+  if (!out.length) return { ok: false, error: 'otc_empty' }
+  return { ok: true, candles: out }
+}
+
+// সেটিংসের "টেস্ট": usage কল ফ্রি, কোটা খরচ হয় না
+export async function testOtcKey(key) {
+  if (!String(key || '').trim()) return { ok: false, error: 'otc_nokey' }
+  const r = await call('/api/otc/test', {}, { headers: otcHeaders(key), timeout: 20000 })
+  return r.ok ? r : { ok: false, error: r.error || 'otc_error' }
+}
+
+// OTC পেয়ারের তালিকা → ড্রপডাউনের মার্কেট অবজেক্ট (নাম অটো, শুধু খোলা পেয়ার)
+export async function fetchOtcMarkets(key) {
+  const k = key || loadOtcKey()
+  if (!k) return { ok: false, error: 'otc_nokey' }
+  const r = await call('/api/otc/symbols', {}, { headers: otcHeaders(k), timeout: 20000 })
+  if (!r.ok) return { ok: false, error: r.error || 'otc_error' }
+  const list = (r.symbols || [])
+    .filter((i) => i && i.isOtc !== false && i.open !== false)
+    .map((i) => {
+      const base = String(i.name || i.symbol).replace(/[_\s-]*otc$/i, '').trim()
+      return {
+        name: `${base} OTC${i.payout ? ' · ' + Math.round(i.payout) + '%' : ''}`,
+        td: OTC_PREFIX + i.symbol,
+        tv: '',
+        cat: 'OTC',
+        otc: true,
+      }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+  return { ok: true, list }
 }
 
 // সেটিংসের "টেস্ট" বাটন: ১টি ক্রেডিটও খরচ করে না
