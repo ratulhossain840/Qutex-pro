@@ -393,9 +393,15 @@ async function otcGet(key, path, params, ttlMs) {
       headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'User-Agent': 'qutex-pro/3' },
       signal: ctrl.signal,
     })
+    const txt = await r.text().catch(() => '')
     let data = null
-    try { data = await r.json() } catch { data = null }
-    if (!r.ok) return { ok: false, error: otcErr(r.status), httpStatus: r.status, message: String(data?.error || '').slice(0, 200) }
+    try { data = JSON.parse(txt) } catch { data = null }
+    if (!r.ok) {
+      // কারণ দেখানোর জন্য: JSON error, নাহলে পেজের লেখা (HTML ট্যাগ বাদে)
+      const why = String(data?.error || data?.message || txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, 180)
+      const open = Array.isArray(data?.open) ? data.open.slice(0, 8).join(', ') : ''
+      return { ok: false, error: otcErr(r.status), httpStatus: r.status, message: open ? `${why} [${open}]` : why }
+    }
     if (ttlMs > 0) otcCache.set(ck, { t: Date.now(), data })
     return { ok: true, data }
   } catch (e) {
