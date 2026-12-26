@@ -37,7 +37,7 @@ const hhmm = (sec) => {
  * @param frvp      analyzeVolumeProfile() ফলাফল | null
  * @param lang      'bn' | 'en'
  */
-export default function GhostCandleChart({ candles, predicted, frvp, live = null, lang = 'bn', height = 230 }) {
+export default function GhostCandleChart({ candles, predicted, frvp, live = null, anchorT = 0, lang = 'bn', height = 230 }) {
   const wrapRef = useRef(null)
   const canvasRef = useRef(null)
   const chartRef = useRef(null)
@@ -215,22 +215,20 @@ export default function GhostCandleChart({ candles, predicted, frvp, live = null
     const g = ghostRef.current
     if (!g) return
     if (!predicted || !predicted.length || !candles || !candles.length) { g.setData([]); return }
-    let lastT = candleTime(candles[candles.length - 1])
+    const realT = Math.max(candleTime(candles[candles.length - 1]), live?.time || 0)
+    // ghost সবসময় তৈরির সময়ের বন্ধ-ক্যান্ডেলের পরে বসে (anchorT) — নতুন ক্যান্ডেল এলে সরে যায় না
+    const lastT = anchorT || candleTime(candles[candles.length - 1])
     if (!lastT) { g.setData([]); return }
-    // লাইভ ক্যান্ডেল চলমান থাকলে ghost তার পরের ক্যান্ডেল থেকে শুরু (ওভারল্যাপ এড়াতে)
-    if (live && live.time === lastT + 60) lastT = live.time
     const pts = predicted.filter(Boolean).map((p, i) => {
       const up = p.close >= p.open
-      return {
-        time: lastT + 60 * (i + 1),
-        open: p.open, high: p.high, low: p.low, close: p.close,
-        color: up ? C.ghostUp : C.ghostDown,
-        borderColor: up ? '#ffffff' : C.gold,
-        wickColor: up ? '#ffffff' : C.gold,
-      }
+      const t = lastT + 60 * (i + 1)
+      const past = t <= realT // এই স্লটে আসল ক্যান্ডেল এসে গেছে → ঝাপসা করে (ভবিষ্যদ্বাণী বনাম আসল তুলনা)
+      const col = up ? (past ? 'rgba(255,255,255,0.22)' : C.ghostUp) : (past ? 'rgba(243,186,47,0.28)' : C.ghostDown)
+      const bd = up ? (past ? 'rgba(255,255,255,0.5)' : '#ffffff') : (past ? 'rgba(243,186,47,0.55)' : C.gold)
+      return { time: t, open: p.open, high: p.high, low: p.low, close: p.close, color: col, borderColor: bd, wickColor: bd }
     })
     g.setData(pts)
-  }, [predicted, candles, height, live?.time])
+  }, [predicted, candles, height, live?.time, anchorT])
 
   // ── FRVP লাইন (POC, VAH, VAL, সাপোর্ট, রেজিস্ট্যান্স) ──
   useEffect(() => {
