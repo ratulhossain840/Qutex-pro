@@ -221,14 +221,12 @@ export default function GhostCandleChart({ candles, predicted, frvp, live = null
     if (!lastT) { g.setData([]); return }
     const pts = predicted.filter(Boolean).map((p, i) => {
       const up = p.close >= p.open
-      return {
-        time: lastT + 60 * (i + 1),
-        open: p.open, high: p.high, low: p.low, close: p.close,
-        color: up ? C.ghostUp : C.ghostDown,
-        borderColor: up ? '#ffffff' : C.gold,
-        wickColor: up ? '#ffffff' : C.gold,
-      }
-    }).filter((x) => x.time > realT) // যে স্লটে আসল ক্যান্ডেল শুরু হয়ে গেছে সেখানে ঘোস্ট আঁকা হয় না (মিশে যাওয়া বন্ধ)
+      const t = lastT + 60 * (i + 1)
+      const bd = up ? '#ffffff' : C.gold
+      // আসল ক্যান্ডেল ওই স্লটে এসে গেলে ঘোস্ট মুছে না — শুধু ফাঁপা (outline) হয়ে আসলের উপর তুলনা দেখায়
+      const hollow = t <= realT
+      return { time: t, open: p.open, high: p.high, low: p.low, close: p.close, color: hollow ? 'rgba(0,0,0,0)' : (up ? C.ghostUp : C.ghostDown), borderColor: bd, wickColor: bd }
+    })
     g.setData(pts)
   }, [predicted, candles, height, live?.time, anchorT])
 
