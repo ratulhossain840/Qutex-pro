@@ -151,6 +151,10 @@ def parse_instruments(instruments):
     return pairs
 
 
+class ReconnectRequested(Exception):
+    pass
+
+
 class Engine:
     """Quotex সংযোগ আলাদা থ্রেডে (নিজের asyncio লুপ) — যাতে PIN-এর অপেক্ষা HTTP আটকায় না।"""
 
@@ -182,6 +186,11 @@ class Engine:
             try:
                 await self._session()
                 backoff = 20
+            except ReconnectRequested:
+                # নিজে চাওয়া পুনঃসংযোগ (/otcssid, /otclogin, /otcreconnect) — অপেক্ষা ছাড়াই আবার
+                await self._close()
+                backoff = 20
+                continue
             except (Exception, SystemExit) as e:  # noqa: BLE001
                 set_status("disconnected", f"{type(e).__name__}: {e}")
             finally:
@@ -232,7 +241,7 @@ class Engine:
             await asyncio.sleep(15)
             if RECONNECT.is_set():
                 RECONNECT.clear()
-                raise RuntimeError("reconnect requested")
+                raise ReconnectRequested("reconnect requested")
             if not await client.check_connect():
                 raise RuntimeError("socket dropped")
             p = parse_instruments(getattr(client.api, "instruments", None))
