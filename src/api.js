@@ -172,8 +172,8 @@ async function tdGet(path, ms = 6000) {
  * ১ মিনিটের ক্যান্ডেল (পুরোনো → নতুন, UTC সময়)। শেষটি চলমান ক্যান্ডেল হতে পারে —
  * ইঞ্জিনের closedCandles() সেটা বাদ দেয়।
  */
-export async function fetchCandles(symbol, apikey, { interval = '1min', size = 150 } = {}) {
-  if (isOtcSymbol(symbol)) return fetchOtcCandles(symbol, { size })
+export async function fetchCandles(symbol, apikey, { interval = '1min', size = 150, fresh = false } = {}) {
+  if (isOtcSymbol(symbol)) return fetchOtcCandles(symbol, { size, fresh })
   if (!apikey) return { ok: false, error: 'td_nokey' }
   const q = `/time_series?symbol=${encodeURIComponent(symbol)}&interval=${interval}&outputsize=${size}&timezone=UTC&order=ASC&apikey=${encodeURIComponent(apikey)}`
   const r = await tdGet(q, 6000)
@@ -191,11 +191,11 @@ export const OTC_PREFIX = 'otc:'
 export const isOtcSymbol = (s) => typeof s === 'string' && s.startsWith(OTC_PREFIX)
 const otcHeaders = (key) => (String(key || '').trim() ? { 'x-otc-key': String(key).trim() } : {})
 
-export async function fetchOtcCandles(symbol, { size = 150 } = {}) {
+export async function fetchOtcCandles(symbol, { size = 150, fresh = false } = {}) {
   const key = loadOtcKey()
   if (!key && !loadOtcWorker()) return { ok: false, error: 'otc_nokey' }
   const sym = String(symbol).slice(OTC_PREFIX.length)
-  const r = await call('/api/otc/candles', { symbol: sym, limit: Math.min(500, size) }, { headers: otcHeaders(key), timeout: 15000 })
+  const r = await call('/api/otc/candles', { symbol: sym, limit: Math.min(500, size), ...(fresh ? { fresh: true } : {}) }, { headers: otcHeaders(key), timeout: 15000 })
   if (!r.ok) return { ok: false, error: r.error || 'otc_error', message: r.message || '', httpStatus: r.httpStatus }
   const out = []
   for (const c of r.candles || []) {
