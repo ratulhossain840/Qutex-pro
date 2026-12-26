@@ -313,6 +313,8 @@ class Engine:
                 cur["low"] = min(cur["low"], px)
                 cur["close"] = px
             st["price"] = px
+        if ticks:
+            S["lastCandleAt"] = time.time()
         cur = st["cur"]
         if cur is not None and int(time.time() // 60) * 60 - cur["time"] > 120:
             cur = None  # টিক অনেকক্ষণ আসেনি — পুরোনো ক্যান্ডেল দেখানো হবে না
