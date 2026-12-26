@@ -32,6 +32,20 @@ const C = {
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
 const APP_BUILD = 'b14-otc-worker-2026-12-26'
+// ইতিহাসের শেষ ক্যান্ডেলের সাথে লাইভ (চলমান) ক্যান্ডেল মেশায়: একই মিনিট হলে বদলায়, পরের মিনিট হলে যোগ করে
+function mergeLive(arr, lv) {
+  if (!lv || !lv.ok || !lv.candle || !arr || !arr.length) return arr
+  const c = lv.candle
+  const last = arr[arr.length - 1]
+  const lt = candleTime(last)
+  const mk = (o) => ({ time: c.time, datetime: new Date(c.time * 1000).toISOString().slice(0, 19).replace('T', ' '), ...o })
+  if (lt === c.time) {
+    return [...arr.slice(0, -1), mk({ open: last.open, high: Math.max(+last.high, c.high), low: Math.min(+last.low, c.low), close: c.close })]
+  }
+  if (lt === c.time - 60) return [...arr, mk({ open: c.open, high: c.high, low: c.low, close: c.close })]
+  return arr
+}
+
 const GEN_SEC = 50 // মিনিটের এই সেকেন্ডে বাটন চাপা/অটো চালু
 const REVEAL_SEC = 54 // এই সেকেন্ডে তাজা ডেটা নিয়ে বিশ্লেষণ → ~৫৫ সেকেন্ডে সিগনাল দেখায়
 const DAILY_TARGET_PCT = 10
@@ -273,7 +287,7 @@ export default function App() {
       } finally { busy = false }
     }
     tick()
-    const h = setInterval(tick, 1500)
+    const h = setInterval(tick, 1000)
     return () => { stop = true; clearInterval(h) }
   }, [market.td, market.otc, otcWorker, boot]) // eslint-disable-line
 
@@ -354,6 +368,11 @@ export default function App() {
       const fetchAndAnalyse = async () => {
         const r = await fetchCandles(market.td, activeKey, { size: 150 })
         if (!r.ok) return { err: r.error, msg: r.message }
+        // OTC (সার্ভার-মোড): ইতিহাসে চলমান ক্যান্ডেল পুরোনো/অনুপস্থিত থাকতে পারে — লাইভ টিক দিয়ে তাজা করা
+        if (market.otc && otcWorker) {
+          const lv = await fetchOtcLive(market.td.replace(/^otc:/, ''))
+          r.candles = mergeLive(r.candles, lv)
+        }
         const nowS = Date.now() / 1000
         const curStart = Math.floor(nowS / 60) * 60
         const usePre = nowS % 60 >= GEN_SEC && candleTime(r.candles[r.candles.length - 1]) === curStart
@@ -431,7 +450,7 @@ export default function App() {
       busyRef.current = false
       setScanning(false)
     }
-  }, [activeKey, locked, isPremium, me, market, lang, minGrade]) // eslint-disable-line
+  }, [activeKey, locked, isPremium, me, market, lang, minGrade, otcWorker]) // eslint-disable-line
 
   // ── ৫৫ সেকেন্ডে অটো-জেনারেট (বাটন আগে চাপলে "অস্ত্রসজ্জিত" থাকে) ──
   useEffect(() => {
