@@ -1272,6 +1272,25 @@ app.listen(PORT, async () => {
     console.warn('⚠️ PUBLIC_URL/RENDER_EXTERNAL_URL (https) নেই — webhook সেট হয়নি, অ্যাডমিন বাটন কাজ করবে না')
   }
 
+  // webhook স্বয়ংক্রিয় মেরামত: অন্য কোনো সার্ভার (পুরোনো সার্ভিস) বটের webhook নিয়ে নিলে ফিরিয়ে আনে
+  if (BASE_URL.startsWith('https://')) {
+    const heal = async () => {
+      try {
+        const want = [[tg, `${BASE_URL}/webhook/${WH_SECRET}`, 'main']]
+        if (SEP) want.push([tgA, `${BASE_URL}/webhook-admin/${WH_SECRET}`, 'admin'])
+        for (const [fn, url, name] of want) {
+          const info = await fn('getWebhookInfo', {})
+          if (info?.ok && info.result?.url !== url) {
+            const r = await fn('setWebhook', { url, secret_token: WH_SECRET, allowed_updates: ['message', 'callback_query'] })
+            console.log(`Webhook heal (${name}):`, r.ok ? 'reset' : r.description)
+          }
+        }
+      } catch (e) { console.error('webhook heal error:', e?.message) }
+    }
+    setTimeout(heal, 20000)
+    setInterval(heal, 3 * 60 * 1000).unref?.()
+  }
+
   if (workerOn()) {
     otcRestoreSession().catch((e) => console.error('otc restore error:', e?.message))
     setTimeout(otcMonitorTick, 25000)
