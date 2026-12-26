@@ -1,0 +1,11 @@
+# FILE: requirements.txt
+# PATH: worker/requirements.txt
+# pyquotex ফর্কের নির্ভরতা (HTTP সার্ভারের জন্য বাড়তি কিছু লাগে না — Python-এর নিজস্ব)
+beautifulsoup4>=4.12
+fake-useragent>=1.5
+requests>=2.31
+certifi
+numpy>=1.26
+orjson>=3.9
+pyfiglet>=1.0
+websocket-client>=1.7
