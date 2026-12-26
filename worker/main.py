@@ -1,0 +1,373 @@
+# FILE: main.py
+# PATH: worker/main.py
+#
+# Quotex OTC ওয়ার্কার — একটি Quotex অ্যাকাউন্টে লগইন করে OTC ক্যান্ডেল/পেয়ার তালিকা দেয়।
+# শুধু 127.0.0.1-এ শোনে (বাইরে থেকে কেউ ঢুকতে পারে না); Node সার্ভার x-worker-secret দিয়ে ডাকে।
+# কোনো ট্রেড করে না — শুধু ডেটা পড়ে। ডেমো (PRACTICE) মোডে চলে।
+#
+# ENV: WORKER_SECRET (আবশ্যক), QUOTEX_EMAIL, QUOTEX_PASSWORD, QUOTEX_SSID (ঐচ্ছিক),
+#      QUOTEX_HOST (ডিফল্ট qxbroker.com), WORKER_PORT (ডিফল্ট 8001)
+
+import asyncio
+import builtins
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [otc-worker] %(message)s")
+log = logging.getLogger("otc-worker")
+
+SECRET = os.getenv("WORKER_SECRET", "").strip()
+HOST = (os.getenv("QUOTEX_HOST", "qxbroker.com") or "qxbroker.com").strip()
+PORT = int(os.getenv("WORKER_PORT", "8001"))
+UA = "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/119.0"
+STARTED = time.time()
+
+# ── শেয়ার্ড অবস্থা (থ্রেড-সেফ) ──────────────────────────────────
+_lock = threading.Lock()
+S = {
+    "status": "starting",      # starting | connecting | connected | pin_required | disconnected | no_credentials
+    "since": time.time(),
+    "error": "",
+    "pinPrompt": "",
+    "pairs": [],               # [{symbol,name,payout,open}]
+    "lastCandleAt": 0,
+}
+CREDS = {
+    "email": os.getenv("QUOTEX_EMAIL", "").strip(),
+    "password": os.getenv("QUOTEX_PASSWORD", "").strip(),
+    "ssid": os.getenv("QUOTEX_SSID", "").strip(),
+}
+PIN_EVENT = threading.Event()
+PIN_BOX = {"code": ""}
+RECONNECT = threading.Event()
+SESSION_READY = threading.Event()  # Node সার্ভার সংরক্ষিত সেশন ফেরত দিলে (বা ৬০ সেকেন্ড পরে) সেট হয়
+SESSION_FILE = os.path.join(os.getcwd(), "session.json")  # pyquotex এখানেই সেশন (টোকেন+কুকি) রাখে
+
+
+def set_status(status, error=""):
+    with _lock:
+        if S["status"] != status:
+            S["since"] = time.time()
+        S["status"] = status
+        S["error"] = str(error)[:200]
+        if status != "pin_required":
+            S["pinPrompt"] = ""
+    log.info("status=%s %s", status, ("· " + str(error)[:120]) if error else "")
+
+
+def mask_email(e):
+    if not e or "@" not in e:
+        return ""
+    n, d = e.split("@", 1)
+    return (n[:2] + "***@" + d) if len(n) > 2 else ("***@" + d)
+
+
+# ── PIN: pyquotex লগইনে ইমেইলে আসা কোড চাইলে input() ডাকে। সেটা আমাদের /pin দিয়ে ভরা হয় ──
+def pin_input(prompt=""):
+    with _lock:
+        S["pinPrompt"] = re.sub(r"\s+", " ", str(prompt)).strip()[:160]
+    PIN_EVENT.clear()
+    PIN_BOX["code"] = ""
+    set_status("pin_required")
+    ok = PIN_EVENT.wait(timeout=600)
+    code = PIN_BOX["code"] if ok else ""
+    PIN_BOX["code"] = ""
+    set_status("connecting")
+    return code or "000000"  # সময় শেষ হলে ভুল কোড → লগইন ব্যর্থ → পরে আবার চেষ্টা
+
+
+builtins.input = pin_input
+
+
+def normalize(raw):
+    out = []
+    for c in raw or []:
+        try:
+            t = int(float(c["time"]))
+            o, h, l, cl = (float(c[k]) for k in ("open", "high", "low", "close"))
+        except Exception:
+            continue
+        if t > 10**12:
+            t //= 1000
+        out.append({"time": t, "open": o, "high": max(h, o, cl), "low": min(l, o, cl), "close": cl})
+    out.sort(key=lambda x: x["time"])
+    dedup = {}
+    for c in out:
+        dedup[c["time"]] = c
+    return [dedup[k] for k in sorted(dedup)]
+
+
+def parse_instruments(instruments):
+    pairs = []
+    for i in instruments or []:
+        try:
+            sym = str(i[1])
+            if not sym.endswith("_otc"):
+                continue
+            name = str(i[2]).replace("\n", " ").strip()
+            payout = i[5] if isinstance(i[5], (int, float)) else None
+            pairs.append({"symbol": sym, "name": name, "payout": payout, "open": bool(i[14])})
+        except Exception:
+            continue
+    return pairs
+
+
+class Engine:
+    """Quotex সংযোগ আলাদা থ্রেডে (নিজের asyncio লুপ) — যাতে PIN-এর অপেক্ষা HTTP আটকায় না।"""
+
+    def __init__(self):
+        self.loop = None
+        self.lock = None
+        self.client = None
+        self.cache = {}
+
+    def start(self):
+        threading.Thread(target=self._thread, daemon=True, name="quotex").start()
+
+    def _thread(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.lock = asyncio.Lock()
+        self.loop.run_until_complete(self._main())
+
+    async def _main(self):
+        backoff = 20
+        # শুরুতে একবার: আগের সেশন ফেরত আসার জন্য অপেক্ষা (না এলে ৬০ সেকেন্ড পর সরাসরি লগইন)
+        await asyncio.get_running_loop().run_in_executor(None, SESSION_READY.wait, 60)
+        while True:
+            if not CREDS["email"] or not (CREDS["password"] or CREDS["ssid"]):
+                set_status("no_credentials", "QUOTEX_EMAIL/PASSWORD নেই")
+                RECONNECT.wait(timeout=30)
+                RECONNECT.clear()
+                continue
+            try:
+                await self._session()
+                backoff = 20
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                set_status("disconnected", f"{type(e).__name__}: {e}")
+            finally:
+                await self._close()
+            RECONNECT.wait(timeout=backoff)
+            RECONNECT.clear()
+            backoff = min(backoff * 2, 300)
+
+    async def _close(self):
+        c, self.client = self.client, None
+        self.cache.clear()
+        if c is not None:
+            try:
+                await asyncio.wait_for(c.close(), 10)
+            except BaseException:  # noqa: BLE001
+                pass
+
+    async def _session(self):
+        from pyquotex.stable_api import Quotex  # দেরিতে: ইম্পোর্ট ত্রুটি স্ট্যাটাসে দেখা যায়
+
+        set_status("connecting")
+        client = Quotex(
+            email=CREDS["email"],
+            password=CREDS["password"] or "x",
+            host=HOST,
+            lang="en",
+            user_agent=UA,
+            root_path=".",
+        )
+        client.set_account_mode("PRACTICE")
+        if CREDS["ssid"]:
+            client.set_session(UA, cookies=None, ssid=CREDS["ssid"])
+        ok, reason = await asyncio.wait_for(client.connect(), 900)
+        if not ok:
+            raise RuntimeError(f"connect failed: {reason}")
+        instruments = await client.get_instruments()
+        pairs = parse_instruments(instruments)
+        if not pairs:
+            raise RuntimeError("no OTC instruments received")
+        self.client = client
+        with _lock:
+            S["pairs"] = pairs
+        set_status("connected")
+        while True:
+            await asyncio.sleep(15)
+            if RECONNECT.is_set():
+                RECONNECT.clear()
+                raise RuntimeError("reconnect requested")
+            if not await client.check_connect():
+                raise RuntimeError("socket dropped")
+            p = parse_instruments(getattr(client.api, "instruments", None))
+            if p:
+                with _lock:
+                    S["pairs"] = p
+
+    async def _candles(self, symbol):
+        async with self.lock:
+            c = self.client
+            if c is None or S["status"] != "connected":
+                raise ConnectionError("not connected")
+            raw = await c.get_candles(symbol, time.time(), 3 * 3600, 60, timeout=25)
+            if raw is None:
+                raise TimeoutError("no candle data")
+            return raw
+
+    def candles(self, symbol):
+        """HTTP থ্রেড থেকে ডাকা হয়। ১৫ সেকেন্ড ক্যাশ — সবার জন্য এক কল।"""
+        hit = self.cache.get(symbol)
+        if hit and time.time() - hit[0] < 15:
+            return hit[1]
+        fut = asyncio.run_coroutine_threadsafe(self._candles(symbol), self.loop)
+        data = normalize(fut.result(timeout=40))
+        if data:
+            self.cache[symbol] = (time.time(), data)
+            S["lastCandleAt"] = time.time()
+        return data
+
+
+ENGINE = Engine()
+
+
+def status_payload():
+    with _lock:
+        pairs = list(S["pairs"])
+        return {
+            "ok": True,
+            "status": S["status"],
+            "since": int(S["since"]),
+            "error": S["error"],
+            "pinPrompt": S["pinPrompt"],
+            "email": mask_email(CREDS["email"]),
+            "mode": "PRACTICE",
+            "pairs": len(pairs),
+            "openPairs": sum(1 for p in pairs if p["open"]),
+            "lastCandleAgo": int(time.time() - S["lastCandleAt"]) if S["lastCandleAt"] else None,
+            "uptime": int(time.time() - STARTED),
+        }
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "otc-worker"
+
+    def log_message(self, *a):  # অ্যাক্সেস লগে সিক্রেট/কোড যেন না আসে
+        pass
+
+    def _send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def _authed(self):
+        got = self.headers.get("x-worker-secret", "")
+        return bool(SECRET) and hmac.compare_digest(got.encode(), SECRET.encode())
+
+    def _body(self, limit=4096):
+        try:
+            n = min(int(self.headers.get("Content-Length") or 0), limit)
+            return json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        if not self._authed():
+            return self._send(403, {"ok": False, "error": "forbidden"})
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path == "/status":
+            return self._send(200, status_payload())
+        if u.path == "/session":
+            try:
+                with open(SESSION_FILE, encoding="utf-8") as f:
+                    text = f.read()
+            except Exception:
+                text = ""
+            return self._send(200, {"ok": True, "data": text})
+        if u.path == "/symbols":
+            if S["status"] != "connected":
+                return self._send(200, {"ok": False, "error": "otc_down", "status": S["status"]})
+            with _lock:
+                return self._send(200, {"ok": True, "symbols": list(S["pairs"])})
+        if u.path == "/candles":
+            sym = (q.get("symbol") or [""])[0]
+            limit = max(1, min(500, int((q.get("limit") or ["150"])[0] or 150)))
+            if S["status"] != "connected":
+                return self._send(200, {"ok": False, "error": "otc_down", "status": S["status"]})
+            with _lock:
+                known = {p["symbol"]: p for p in S["pairs"]}
+            if sym not in known:
+                return self._send(200, {"ok": False, "error": "otc_symbol"})
+            try:
+                data = ENGINE.candles(sym)
+            except Exception as e:  # noqa: BLE001
+                log.warning("candles %s failed: %s: %s", sym, type(e).__name__, e)
+                return self._send(200, {"ok": False, "error": "otc_error", "message": f"{type(e).__name__}"})
+            if not data:
+                return self._send(200, {"ok": False, "error": "otc_empty"})
+            return self._send(200, {"ok": True, "candles": data[-limit:]})
+        self._send(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self):
+        if not self._authed():
+            return self._send(403, {"ok": False, "error": "forbidden"})
+        u = urlparse(self.path)
+        b = self._body(65536 if u.path == "/session" else 4096)
+        if u.path == "/session":
+            text = str(b.get("data", ""))
+            if text:
+                try:
+                    if not isinstance(json.loads(text), dict):
+                        raise ValueError("not a dict")
+                    with open(SESSION_FILE, "w", encoding="utf-8") as f:
+                        f.write(text)
+                except Exception:
+                    return self._send(200, {"ok": False, "error": "bad_session"})
+            SESSION_READY.set()
+            return self._send(200, {"ok": True})
+        if u.path == "/pin":
+            code = re.sub(r"\D", "", str(b.get("code", "")))
+            if not (4 <= len(code) <= 8):
+                return self._send(200, {"ok": False, "error": "bad_code"})
+            if S["status"] != "pin_required":
+                return self._send(200, {"ok": False, "error": "no_pin_needed", "status": S["status"]})
+            PIN_BOX["code"] = code
+            PIN_EVENT.set()
+            return self._send(200, {"ok": True})
+        if u.path == "/login":
+            email = str(b.get("email", "")).strip()
+            password = str(b.get("password", "")).strip()
+            if "@" not in email or len(password) < 4:
+                return self._send(200, {"ok": False, "error": "bad_login"})
+            CREDS.update({"email": email, "password": password, "ssid": ""})
+            RECONNECT.set()
+            return self._send(200, {"ok": True})
+        if u.path == "/ssid":
+            ssid = str(b.get("ssid", "")).strip()
+            if len(ssid) < 20 or not CREDS["email"]:
+                return self._send(200, {"ok": False, "error": "bad_ssid"})
+            CREDS["ssid"] = ssid
+            RECONNECT.set()
+            return self._send(200, {"ok": True})
+        if u.path == "/reconnect":
+            RECONNECT.set()
+            return self._send(200, {"ok": True})
+        self._send(404, {"ok": False, "error": "not_found"})
+
+
+def main():
+    if not SECRET or len(SECRET) < 12:
+        log.error("WORKER_SECRET নেই বা ছোট (১২+ অক্ষর) — ওয়ার্কার চালু হলো না")
+        raise SystemExit(1)
+    ENGINE.start()
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    log.info("listening on 127.0.0.1:%s", PORT)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
