@@ -573,6 +573,8 @@ async function otcSaveSession() {
 }
 
 // ── অ্যাডমিনকে জানানো: সংযোগ হলে / কাটলে / PIN লাগলে ──────────────
+let otcDownSince = 0
+let otcAsked = false
 let otcLast = ''
 let otcFails = 0
 async function otcMonitorTick() {
@@ -582,6 +584,16 @@ async function otcMonitorTick() {
   if (!r.status) { if (++otcFails < 3) return; cur = 'unreachable' } else { otcFails = 0; cur = r.status }
   if (cur === 'connecting' || cur === 'starting') return
   if (cur === 'connected') otcSaveSession().catch((e) => console.error('otc session save error:', e?.message))
+  // SSID মেয়াদ শেষ হলে (৩ মিনিটের বেশি সংযোগ নেই) নতুন SSID চেয়ে মেসেজ — একবারই
+  if (cur === 'connected') { otcDownSince = 0; otcAsked = false }
+  else if (cur === 'disconnected' || cur === 'no_credentials') {
+    if (!otcDownSince) otcDownSince = Date.now()
+    if (!otcAsked && Date.now() - otcDownSince > 3 * 60000) {
+      otcAsked = true
+      const ask = '🔑 <b>OTC-র জন্য নতুন SSID লাগবে</b>\nপুরোনো SSID-র মেয়াদ সম্ভবত শেষ।\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) আপনার "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) এখানে পাঠান:\n<code>/otcssid টোকেন</code>\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)'
+      for (const a of ADMIN_IDS) await sendA(a, ask).catch(() => {})
+    }
+  }
   if (cur === otcLast) return
   otcLast = cur
   const msgs = {
