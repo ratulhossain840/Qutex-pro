@@ -32,6 +32,14 @@ const C = {
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
 const APP_BUILD = 'b14-otc-worker-2026-12-26'
+const toCandle = (c) => ({ time: c.time, datetime: new Date(c.time * 1000).toISOString().slice(0, 19).replace('T', ' '), open: c.open, high: c.high, low: c.low, close: c.close })
+// বন্ধ হয়ে যাওয়া লাইভ ক্যান্ডেল যোগ করা (সার্ভারের ইতিহাসে আসতে দেরি হলেও চার্টে ক্যান্ডেল মিসিং হয় না)
+const appendFinal = (arr, c) => {
+  if (!c || !arr || !arr.length) return arr
+  const lt = candleTime(arr[arr.length - 1])
+  return c.time > lt && c.time - lt <= 300 ? [...arr, toCandle(c)] : arr
+}
+
 // ইতিহাসের শেষ ক্যান্ডেলের সাথে লাইভ (চলমান) ক্যান্ডেল মেশায়: একই মিনিট হলে বদলায়, পরের মিনিট হলে যোগ করে
 function mergeLive(arr, lv) {
   if (!lv || !lv.ok || !lv.candle || !arr || !arr.length) return arr
@@ -279,11 +287,18 @@ export default function App() {
         setLive(r.candle)
         if (liveMinRef.current && r.candle.time > liveMinRef.current) {
           const m = r.candle.time
-          setTimeout(async () => {
+          if (r.prev) setCandles((cs) => appendFinal(cs, r.prev)) // আগের মিনিটের চূড়ান্ত ক্যান্ডেল সাথে সাথে চার্টে
+          // সার্ভারের তাজা ইতিহাস (ক্যাশ ছাড়া) দিয়ে মিলিয়ে নেওয়া; সার্ভারে যা এখনো আসেনি সেটা স্থানীয়টা রাখে
+          const reconcile = async () => {
             if (stop) return
-            const c = await fetchCandles(sym, 'otc', { size: 150 })
-            if (!stop && c.ok) setCandles(closedCandles(c.candles))
-          }, 1500)
+            const c = await fetchCandles(sym, 'otc', { size: 150, fresh: true })
+            if (stop || !c.ok) return
+            const srv = closedCandles(c.candles)
+            if (!srv.length) return
+            const lt = candleTime(srv[srv.length - 1])
+            setCandles((cs) => [...srv, ...cs.filter((x) => candleTime(x) > lt)])
+          }
+          setTimeout(reconcile, 2500)
           liveMinRef.current = m
         }
         if (!liveMinRef.current) liveMinRef.current = r.candle.time
