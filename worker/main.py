@@ -85,7 +85,23 @@ def pin_input(prompt=""):
 
 builtins.input = pin_input
 
-DIAG = {"login": ""}
+DIAG = {"login": "", "ws": []}
+
+
+class _WsRing(logging.Handler):
+    """pyquotex-এর সতর্কতা/ত্রুটি (যেমন "Token rejected", ws ত্রুটি) শেষ কয়েকটি ধরে রাখে — কারণ দেখাতে।"""
+
+    def emit(self, record):
+        if record.name == "otc-worker" or record.levelno < logging.WARNING:
+            return
+        try:
+            msg = re.sub(r"\s+", " ", record.getMessage())[:110]
+            DIAG["ws"] = (DIAG["ws"] + [f"{record.name.split('.')[-1]}: {msg}"])[-3:]
+        except Exception:  # noqa: BLE001
+            pass
+
+
+logging.getLogger().addHandler(_WsRing())
 
 
 def install_login_diag():
@@ -225,6 +241,7 @@ class Engine:
 
         install_login_diag()
         DIAG["login"] = ""
+        DIAG["ws"] = []
         set_status("connecting")
         client = Quotex(
             email=CREDS["email"],
@@ -239,6 +256,17 @@ class Engine:
             client.set_session(UA, cookies=None, ssid=CREDS["ssid"])
         ok, reason = await asyncio.wait_for(client.connect(), 900)
         if not ok:
+            try:
+                st = client.api.state
+                why = (f"ws_open={getattr(st, 'check_websocket_if_connect', None)} "
+                       f"ws_err={str(getattr(st, 'websocket_error_reason', None))[:90]} "
+                       f"token_rejected={getattr(st, 'check_rejected_connection', None)} "
+                       f"auth_ok={getattr(st, 'check_accepted_connection', None)}")
+                DIAG["login"] = (DIAG["login"] + " | " if DIAG["login"] else "") + why
+            except Exception:  # noqa: BLE001
+                pass
+            if DIAG["ws"]:
+                DIAG["login"] += " | " + " ; ".join(DIAG["ws"])
             extra = f" | {DIAG['login']}" if DIAG["login"] else ""
             raise RuntimeError(f"connect failed: {reason}{extra}")
         instruments = await client.get_instruments()
