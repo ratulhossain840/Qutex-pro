@@ -56,7 +56,7 @@ def set_status(status, error=""):
         if S["status"] != status:
             S["since"] = time.time()
         S["status"] = status
-        S["error"] = str(error)[:200]
+        S["error"] = str(error)[:360]
         if status != "pin_required":
             S["pinPrompt"] = ""
     log.info("status=%s %s", status, ("· " + str(error)[:120]) if error else "")
@@ -84,6 +84,38 @@ def pin_input(prompt=""):
 
 
 builtins.input = pin_input
+
+DIAG = {"login": ""}
+
+
+def install_login_diag():
+    """লগইন ব্যর্থ হলে Quotex আসলে কী পাতা ফেরত দিল (Cloudflare/ক্যাপচা/ভুল পাসওয়ার্ড) তা ধরে রাখে।"""
+    try:
+        from pyquotex.http import login as L
+
+        if getattr(L.Login, "_diag_installed", False):
+            return
+        orig = L.Login.success_login
+
+        def wrapped(self):
+            try:
+                r = self.response
+                soup = self.get_soup()
+                title = (soup.title.string if soup.title and soup.title.string else "").strip()
+                text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:140]
+                low = (title + " " + text).lower()
+                kind = "cloudflare" if ("just a moment" in low or "cloudflare" in low or "attention required" in low) \
+                    else "captcha" if ("captcha" in low or "recaptcha" in low) else ""
+                DIAG["login"] = f"http={getattr(r, 'status_code', '?')} url={str(getattr(r, 'url', ''))[:70]} title={title[:50]!r} {kind} text={text[:100]!r}"
+            except Exception as e:  # noqa: BLE001
+                DIAG["login"] = f"diag error {type(e).__name__}"
+            return orig(self)
+
+        L.Login.success_login = wrapped
+        L.Login._diag_installed = True
+    except Exception as e:  # noqa: BLE001
+        log.warning("login diag not installed: %s", e)
+
 
 
 def normalize(raw):
@@ -170,6 +202,8 @@ class Engine:
     async def _session(self):
         from pyquotex.stable_api import Quotex  # দেরিতে: ইম্পোর্ট ত্রুটি স্ট্যাটাসে দেখা যায়
 
+        install_login_diag()
+        DIAG["login"] = ""
         set_status("connecting")
         client = Quotex(
             email=CREDS["email"],
@@ -184,7 +218,8 @@ class Engine:
             client.set_session(UA, cookies=None, ssid=CREDS["ssid"])
         ok, reason = await asyncio.wait_for(client.connect(), 900)
         if not ok:
-            raise RuntimeError(f"connect failed: {reason}")
+            extra = f" | {DIAG['login']}" if DIAG["login"] else ""
+            raise RuntimeError(f"connect failed: {reason}{extra}")
         instruments = await client.get_instruments()
         pairs = parse_instruments(instruments)
         if not pairs:
