@@ -163,6 +163,7 @@ class Engine:
         self.lock = None
         self.client = None
         self.cache = {}
+        self.live_state = {}  # symbol -> {"used": ts, "cur": candle|None, "price": float|None}
 
     def start(self):
         threading.Thread(target=self._thread, daemon=True, name="quotex").start()
@@ -202,6 +203,7 @@ class Engine:
     async def _close(self):
         c, self.client = self.client, None
         self.cache.clear()
+        self.live_state.clear()
         if c is not None:
             try:
                 await asyncio.wait_for(c.close(), 10)
@@ -244,6 +246,7 @@ class Engine:
                 raise ReconnectRequested("reconnect requested")
             if not await client.check_connect():
                 raise RuntimeError("socket dropped")
+            self._live_gc(client)
             p = parse_instruments(getattr(client.api, "instruments", None))
             if p:
                 with _lock:
@@ -258,6 +261,67 @@ class Engine:
             if raw is None:
                 raise TimeoutError("no candle data")
             return raw
+
+    def _live_gc(self, client):
+        # ৬০ সেকেন্ড কেউ না চাইলে সাবস্ক্রিপশন বন্ধ (ব্যান্ডউইথ ও ঝুঁকি কমাতে)
+        now = time.time()
+        for sym in [k for k, v in self.live_state.items() if now - v["used"] > 60]:
+            self.live_state.pop(sym, None)
+            try:
+                client.stop_candles_stream(sym)
+                client.api.realtime_price[sym] = []
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _live(self, symbol, base):
+        """চলমান (forming) ১-মিনিট ক্যান্ডেল: সাবস্ক্রাইব → টিক পড়া → মিনিটের OHLC।"""
+        c = self.client
+        if c is None or S["status"] != "connected":
+            raise ConnectionError("not connected")
+        st = self.live_state.get(symbol)
+        if st is None:
+            st = {"used": time.time(), "cur": None, "price": None}
+            self.live_state[symbol] = st
+            c.start_candles_stream(symbol, 60)
+            await asyncio.sleep(0.4)
+        st["used"] = time.time()
+        buf = c.api.realtime_price.get(symbol)
+        ticks = []
+        while buf:
+            ticks.append(buf.pop(0))  # ws থ্রেডের সাথে নিরাপদ: একটা একটা করে তোলা
+        for t in ticks:
+            try:
+                ts = float(t["time"])
+                px = float(t["price"])
+            except Exception:  # noqa: BLE001
+                continue
+            if ts > 1e12:
+                ts /= 1000.0
+            m = int(ts // 60) * 60
+            cur = st["cur"]
+            if cur is None or m > cur["time"]:
+                # নতুন মিনিট: ইতিহাসে ওই মিনিটের ক্যান্ডেল থাকলে তার open ব্যবহার
+                o = px
+                if cur is not None:
+                    o = cur["close"]
+                elif base and base[-1]["time"] == m:
+                    o = base[-1]["open"]
+                cur = {"time": m, "open": o, "high": max(o, px), "low": min(o, px), "close": px}
+                st["cur"] = cur
+            elif m == cur["time"]:
+                cur["high"] = max(cur["high"], px)
+                cur["low"] = min(cur["low"], px)
+                cur["close"] = px
+            st["price"] = px
+        cur = st["cur"]
+        if cur is not None and int(time.time() // 60) * 60 - cur["time"] > 120:
+            cur = None  # টিক অনেকক্ষণ আসেনি — পুরোনো ক্যান্ডেল দেখানো হবে না
+        return {"candle": dict(cur) if cur else None, "price": st["price"], "ticks": len(ticks)}
+
+    def live(self, symbol):
+        base = self.cache.get(symbol, (0, []))[1]
+        fut = asyncio.run_coroutine_threadsafe(self._live(symbol, base), self.loop)
+        return fut.result(timeout=10)
 
     def candles(self, symbol):
         """HTTP থ্রেড থেকে ডাকা হয়। ১৫ সেকেন্ড ক্যাশ — সবার জন্য এক কল।"""
@@ -354,6 +418,21 @@ class H(BaseHTTPRequestHandler):
             if not data:
                 return self._send(200, {"ok": False, "error": "otc_empty"})
             return self._send(200, {"ok": True, "candles": data[-limit:]})
+        if u.path == "/live":
+            sym = (q.get("symbol") or [""])[0]
+            if S["status"] != "connected":
+                return self._send(200, {"ok": False, "error": "otc_down", "status": S["status"]})
+            with _lock:
+                known = {p["symbol"] for p in S["pairs"]}
+            if sym not in known:
+                return self._send(200, {"ok": False, "error": "otc_symbol"})
+            try:
+                out = ENGINE.live(sym)
+            except Exception as e:  # noqa: BLE001
+                log.warning("live %s failed: %s: %s", sym, type(e).__name__, e)
+                return self._send(200, {"ok": False, "error": "otc_error", "message": type(e).__name__})
+            out.update({"ok": True, "now": time.time()})
+            return self._send(200, out)
         self._send(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
