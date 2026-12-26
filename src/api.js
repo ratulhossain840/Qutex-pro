@@ -60,7 +60,7 @@ export const store = {
   del(k) { try { localStorage.removeItem(k) } catch { /* ignore */ } },
 }
 
-export const KEYS = { gemini: 'qx_gemini_keys', twelve: 'qx_twelve_key', otc: 'qx_otc_key', otcList: 'qx_otc_list', lang: 'qx_lang', balance: 'qx_rules_v2' }
+export const KEYS = { gemini: 'qx_gemini_keys', twelve: 'qx_twelve_key', otc: 'qx_otc_key', otcList: 'qx_otc_list', otcWorker: 'qx_otc_worker', lang: 'qx_lang', balance: 'qx_rules_v2' }
 
 export const loadGeminiKeys = () => {
   const a = store.get(KEYS.gemini, [])
@@ -70,6 +70,9 @@ export const saveGeminiKeys = (arr) => store.set(KEYS.gemini, (arr || []).map((s
 export const loadTwelveKey = () => String(store.get(KEYS.twelve, '') || '')
 export const saveTwelveKey = (k) => store.set(KEYS.twelve, String(k || '').trim())
 export const loadOtcKey = () => String(store.get(KEYS.otc, '') || '')
+// সার্ভারের নিজস্ব OTC ওয়ার্কার চালু থাকলে ইউজারের key লাগে না (সার্ভার /api/config-এ জানায়)
+export const loadOtcWorker = () => store.get(KEYS.otcWorker, false) === true
+export const saveOtcWorker = (v) => store.set(KEYS.otcWorker, !!v)
 export const saveOtcKey = (k) => store.set(KEYS.otc, String(k || '').trim())
 // OTC পেয়ার তালিকার ক্যাশ (৬ ঘণ্টা) — প্রতিবার অ্যাপ খুললে কোটা খরচ না করতে
 export const loadOtcList = () => {
@@ -186,11 +189,11 @@ export async function fetchCandles(symbol, apikey, { interval = '1min', size = 1
 // key শুধু এই ডিভাইসে থাকে; প্রতিটি কলে হেডারে যায়, সার্ভার সেভ করে না।
 export const OTC_PREFIX = 'otc:'
 export const isOtcSymbol = (s) => typeof s === 'string' && s.startsWith(OTC_PREFIX)
-const otcHeaders = (key) => ({ 'x-otc-key': String(key || '').trim() })
+const otcHeaders = (key) => (String(key || '').trim() ? { 'x-otc-key': String(key).trim() } : {})
 
 export async function fetchOtcCandles(symbol, { size = 150 } = {}) {
   const key = loadOtcKey()
-  if (!key) return { ok: false, error: 'otc_nokey' }
+  if (!key && !loadOtcWorker()) return { ok: false, error: 'otc_nokey' }
   const sym = String(symbol).slice(OTC_PREFIX.length)
   const r = await call('/api/otc/candles', { symbol: sym, limit: Math.min(500, size) }, { headers: otcHeaders(key), timeout: 15000 })
   if (!r.ok) return { ok: false, error: r.error || 'otc_error', message: r.message || '', httpStatus: r.httpStatus }
@@ -207,7 +210,7 @@ export async function fetchOtcCandles(symbol, { size = 150 } = {}) {
 
 // সেটিংসের "টেস্ট": usage কল ফ্রি, কোটা খরচ হয় না
 export async function testOtcKey(key) {
-  if (!String(key || '').trim()) return { ok: false, error: 'otc_nokey' }
+  if (!String(key || '').trim() && !loadOtcWorker()) return { ok: false, error: 'otc_nokey' }
   const r = await call('/api/otc/test', {}, { headers: otcHeaders(key), timeout: 20000 })
   return r.ok ? r : { ok: false, error: r.error || 'otc_error', message: r.message || '', httpStatus: r.httpStatus }
 }
@@ -215,13 +218,13 @@ export async function testOtcKey(key) {
 // OTC পেয়ারের তালিকা → ড্রপডাউনের মার্কেট অবজেক্ট (নাম অটো, শুধু খোলা পেয়ার)
 export async function fetchOtcMarkets(key) {
   const k = key || loadOtcKey()
-  if (!k) return { ok: false, error: 'otc_nokey' }
+  if (!k && !loadOtcWorker()) return { ok: false, error: 'otc_nokey' }
   const r = await call('/api/otc/symbols', {}, { headers: otcHeaders(k), timeout: 20000 })
   if (!r.ok) return { ok: false, error: r.error || 'otc_error', message: r.message || '', httpStatus: r.httpStatus }
   const list = (r.symbols || [])
     .filter((i) => i && i.isOtc !== false && i.open !== false)
     .map((i) => {
-      const base = String(i.name || i.symbol).replace(/[_\s-]*otc$/i, '').trim()
+      const base = String(i.name || i.symbol).replace(/[\s_-]*\(?otc\)?\s*$/i, '').trim()
       return {
         name: `${base} OTC${i.payout ? ' · ' + Math.round(i.payout) + '%' : ''}`,
         td: OTC_PREFIX + i.symbol,
@@ -233,6 +236,9 @@ export async function fetchOtcMarkets(key) {
     .sort((a, b) => a.name.localeCompare(b.name))
   return { ok: true, list }
 }
+
+// OTC সার্ভার সংযোগের অবস্থা (শুধু ওয়ার্কার মোডে অর্থবহ)
+export const fetchOtcStatus = () => call('/api/otc/status', {}, { timeout: 15000, retry: false })
 
 // সেটিংসের "টেস্ট" বাটন: ১টি ক্রেডিটও খরচ করে না
 export async function testTwelveKey(apikey) {
