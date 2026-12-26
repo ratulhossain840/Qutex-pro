@@ -238,6 +238,7 @@ export async function fetchOtcMarkets(key) {
 }
 
 // OTC সার্ভার সংযোগের অবস্থা (শুধু ওয়ার্কার মোডে অর্থবহ)
+export const fetchOtcLive = (symbol) => call('/api/otc/live', { symbol }, { timeout: 6000, retry: false })
 export const fetchOtcStatus = () => call('/api/otc/status', {}, { timeout: 15000, retry: false })
 
 // সেটিংসের "টেস্ট" বাটন: ১টি ক্রেডিটও খরচ করে না
