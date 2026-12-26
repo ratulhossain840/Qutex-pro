@@ -126,6 +126,9 @@ export default function App() {
   const activeKey = market.otc ? (otcReady ? 'otc' : '') : tdKey
   const [candles, setCandles] = useState([])
   const [live, setLive] = useState(null)
+  const [showPick, setShowPick] = useState(false)
+  const [pickTab, setPickTab] = useState('real')
+  const [pickQ, setPickQ] = useState('')
   const [sig, setSig] = useState(() => (restoredRef.current && restoredRef.current.sig) || null)
   const [ghost, setGhost] = useState(() => (restoredRef.current && restoredRef.current.ghost) || null)
   const [ghostBusy, setGhostBusy] = useState(false)
@@ -416,7 +419,13 @@ export default function App() {
         .then((p) => {
           if (!p) return
           const mv = (c) => ({ open: c.open + shift, high: c.high + shift, low: c.low + shift, close: c.close + shift })
-          const g = shift && p.candle1 ? { ...p, candle1: mv(p.candle1), candle2: mv(p.candle2) } : p
+          let g = shift && p.candle1 ? { ...p, candle1: mv(p.candle1), candle2: mv(p.candle2) } : p
+          // ghost গ্যাপ-মুক্ত: প্রথম ক্যান্ডেলের open = শেষ আসল close, দ্বিতীয়ের open = প্রথমের close
+          if (g.ok && g.candle1 && g.candle2) {
+            const fx = (c, o) => ({ open: o, close: +c.close, high: Math.max(+c.high, o, +c.close), low: Math.min(+c.low, o, +c.close) })
+            const c1 = fx(g.candle1, lastC(f.closed))
+            g = { ...g, candle1: c1, candle2: fx(g.candle2, c1.close), anchorT: candleTime(f.closed[f.closed.length - 1]) }
+          }
           const agrees = g.ok && res.direction ? (res.direction === 'CALL') === (g.candle1.close >= g.candle1.open) : g.agrees ?? null
           setGhost({ ...g, agrees })
           if (g.ok && agrees === false) haptic('warning')
@@ -631,6 +640,44 @@ export default function App() {
         <Btn onClick={() => { if (window.confirm(L('score.resetConfirm'))) setBank((b) => ({ ...freshBank(b.balance), level: 1 })) }} style={{ padding: '0 10px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.muted, fontSize: 13 }}>↺</Btn>
       </div>
 
+
+      {/* ── মার্কেট বাছাই: রিয়েল ও OTC আলাদা ট্যাব ── */}
+      {showPick && (
+        <div onClick={() => setShowPick(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', zIndex: 60, display: 'flex', alignItems: 'flex-end' }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ width: '100%', maxHeight: '82vh', background: C.card, borderRadius: '16px 16px 0 0', border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column' }}>
+            <div style={{ display: 'flex', gap: 8, padding: '12px 12px 8px' }}>
+              {[['real', L('pick.real')], ['otc', L('pick.otc')]].map(([k, label]) => (
+                <Btn key={k} onClick={() => setPickTab(k)} style={{ flex: 1, padding: '10px 6px', borderRadius: 8, fontWeight: 800, fontSize: 12.5, background: pickTab === k ? (k === 'otc' ? C.gold : C.green) : C.panel, color: pickTab === k ? '#000' : C.muted, border: `1px solid ${C.border}` }}>{label}</Btn>
+              ))}
+              <Btn onClick={() => setShowPick(false)} style={{ padding: '10px 12px', borderRadius: 8, background: C.panel, color: C.muted, border: `1px solid ${C.border}` }}>✕</Btn>
+            </div>
+            <div style={{ padding: '0 12px 8px' }}>
+              <input value={pickQ} onChange={(e) => setPickQ(e.target.value)} placeholder={L('pick.search')}
+                style={{ width: '100%', boxSizing: 'border-box', padding: '10px 12px', borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 13 }} />
+            </div>
+            <div style={{ overflowY: 'auto', padding: '0 12px 16px', WebkitOverflowScrolling: 'touch' }}>
+              {pickTab === 'otc' && !otcReady && <div style={{ color: C.muted, fontSize: 12, padding: 12 }}>{L('pick.otcOff')}</div>}
+              {(pickTab === 'otc' ? ['OTC'] : cats.filter((c) => c !== 'OTC')).map((cat) => {
+                const q = pickQ.trim().toLowerCase()
+                const items = marketsAll.filter((m) => m.cat === cat && (!q || m.name.toLowerCase().includes(q)))
+                if (!items.length) return null
+                return (
+                  <div key={cat}>
+                    {pickTab === 'real' && <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 800, margin: '10px 2px 4px' }}>{L(`cat.${cat}`)}</div>}
+                    {items.map((m) => (
+                      <Btn key={m.td} onClick={() => { setMarket(m); setShowPick(false) }}
+                        style={{ width: '100%', display: 'flex', justifyContent: 'space-between', padding: '11px 10px', marginTop: 4, borderRadius: 8, textAlign: 'left', fontSize: 13, background: m.td === market.td ? 'rgba(14,203,129,0.12)' : C.panel, color: C.text, border: `1px solid ${m.td === market.td ? C.green : C.border}` }}>
+                        <span>{m.name}</span>{m.td === market.td && <span style={{ color: C.green }}>✓</span>}
+                      </Btn>
+                    ))}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── TradingView লাইভ চার্ট (আসল ক্যান্ডেল) — OTC-তে TradingView নেই, নিচের চার্টে দেখুন ── */}
       {market.otc ? (
         <div style={{ margin: '10px 12px 0', padding: '10px 12px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.muted, fontSize: 11.5, lineHeight: 1.6 }}>
@@ -656,7 +703,7 @@ export default function App() {
             <span style={{ fontSize: 10, color: C.muted, fontWeight: 700 }}>{L('ghost.title')}</span>
             {ghostBusy && <span style={{ fontSize: 10, color: C.gold }}>{L('ghost.thinking')}</span>}
           </div>
-          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} live={market.otc ? live : null} lang={lang} height={230} />
+          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} live={market.otc ? live : null} anchorT={ghost?.anchorT || 0} lang={lang} height={230} />
           {ghost && (
             <div style={{ marginTop: 8, fontSize: 11, color: '#aab', lineHeight: 1.5, textAlign: 'center' }}>
               {ghost.reason}
@@ -817,14 +864,10 @@ export default function App() {
             )}
 
             {/* ── মার্কেট ও বাটন ── */}
-            <select value={market.td} onChange={(e) => setMarket(marketsAll.find((m) => m.td === e.target.value) || allMarkets[0])}
-              style={{ padding: '11px 12px', borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 12 }}>
-              {cats.map((cat) => (
-                <optgroup key={cat} label={L(`cat.${cat}`)}>
-                  {marketsAll.filter((m) => m.cat === cat).map((m) => <option key={m.td} value={m.td}>{m.name}</option>)}
-                </optgroup>
-              ))}
-            </select>
+            <Btn onClick={() => { setPickTab(market.otc ? 'otc' : 'real'); setPickQ(''); setShowPick(true) }}
+              style={{ padding: '11px 12px', borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', textAlign: 'left' }}>
+              <span>{market.name}</span><span style={{ color: C.muted }}>▾</span>
+            </Btn>
             {market.otc && otcWorker && otcSt && (
               <div style={{ fontSize: 10.5, textAlign: 'center', color: otcSt.status === 'connected' ? C.green : C.red }}>
                 {otcSt.status === 'connected' ? L('otc.live', { n: otcSt.openPairs ?? 0 }) : L('otc.down')}
