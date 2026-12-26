@@ -100,6 +100,8 @@ const S = {
   'err.otc_empty': { bn: 'OTC ক্যান্ডেল খালি এসেছে (পেয়ার বন্ধ থাকতে পারে)', en: 'OTC candles came back empty (the pair may be closed)' },
   'st.needOtcKey': { bn: 'OTC key দিন (⚙️ Settings)', en: 'Add the OTC key (⚙️ Settings)' },
   'cat.OTC': { bn: 'OTC (Quotex)', en: 'OTC (Quotex)' },
+  'otc.liveChart': { bn: '🟢 OTC লাইভ চার্ট — বর্তমান দাম {p}', en: '🟢 OTC live chart — price {p}' },
+  'sig.conflict': { bn: '⚠️ ইঞ্জিন ও Gemini ঘোস্ট ক্যান্ডেল উল্টো দিক বলছে — এই ট্রেড এড়িয়ে যাওয়াই নিরাপদ', en: '⚠️ Engine and Gemini ghost disagree — safer to skip this trade' },
   'otc.chartNote': { bn: 'OTC পেয়ার TradingView-এ নেই। আসল OTC ক্যান্ডেল নিচের চার্টে দেখুন।', en: 'OTC pairs are not on TradingView. See the real OTC candles in the chart below.' },
   'set.otc.titleServer': { bn: '📡 OTC ডেটা (সার্ভার থেকে)', en: '📡 OTC data (from server)' },
   'set.otc.serverHint': { bn: 'OTC ডেটা সার্ভার থেকে আসে — আপনার কোনো key লাগবে না। OTC পেয়ার সিলেক্ট করলেই OTC ডেটা চলে, বাকি সময় রিয়েল মার্কেট। OTC পেয়ার তালিকা ড্রপডাউনে নিজে থেকে আসে।', en: 'OTC data comes from the server — no key needed. OTC data is used only when you pick an OTC pair; otherwise the real market runs. OTC pairs appear in the dropdown automatically.' },
