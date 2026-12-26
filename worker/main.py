@@ -333,6 +333,8 @@ class Engine:
                     o = base[-1]["open"]
                 elif base and base[-1]["time"] == m - 60:
                     o = base[-1]["close"]
+                if cur is not None:
+                    st["prev"] = dict(cur)  # বন্ধ হওয়া ক্যান্ডেলের চূড়ান্ত রূপ — অ্যাপ এটা দিয়ে মিসিং ক্যান্ডেল পূরণ করে
                 cur = {"time": m, "open": o, "high": max(o, px), "low": min(o, px), "close": px}
                 st["cur"] = cur
             elif m == cur["time"]:
@@ -345,17 +347,20 @@ class Engine:
         cur = st["cur"]
         if cur is not None and int(time.time() // 60) * 60 - cur["time"] > 120:
             cur = None  # টিক অনেকক্ষণ আসেনি — পুরোনো ক্যান্ডেল দেখানো হবে না
-        return {"candle": dict(cur) if cur else None, "price": st["price"], "ticks": len(ticks)}
+        prev = st.get("prev")
+        if prev is not None and int(time.time() // 60) * 60 - prev["time"] > 180:
+            prev = None
+        return {"candle": dict(cur) if cur else None, "prev": dict(prev) if prev else None, "price": st["price"], "ticks": len(ticks)}
 
     def live(self, symbol):
         base = self.cache.get(symbol, (0, []))[1]
         fut = asyncio.run_coroutine_threadsafe(self._live(symbol, base), self.loop)
         return fut.result(timeout=10)
 
-    def candles(self, symbol):
+    def candles(self, symbol, fresh=False):
         """HTTP থ্রেড থেকে ডাকা হয়। ১৫ সেকেন্ড ক্যাশ — সবার জন্য এক কল।"""
         hit = self.cache.get(symbol)
-        if hit and time.time() - hit[0] < 15:
+        if hit and not fresh and time.time() - hit[0] < 15:
             return hit[1]
         fut = asyncio.run_coroutine_threadsafe(self._candles(symbol), self.loop)
         data = normalize(fut.result(timeout=40))
@@ -440,7 +445,7 @@ class H(BaseHTTPRequestHandler):
             if sym not in known:
                 return self._send(200, {"ok": False, "error": "otc_symbol"})
             try:
-                data = ENGINE.candles(sym)
+                data = ENGINE.candles(sym, (q.get("fresh") or [""])[0] == "1")
             except Exception as e:  # noqa: BLE001
                 log.warning("candles %s failed: %s: %s", sym, type(e).__name__, e)
                 return self._send(200, {"ok": False, "error": "otc_error", "message": f"{type(e).__name__}"})
