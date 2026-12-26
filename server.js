@@ -491,7 +491,7 @@ app.post('/api/otc/candles', ipLimiter, auth, otcLimiter, ah(async (req, res) =>
   if (!/^[A-Za-z0-9_#./\-]{2,32}$/.test(symbol)) return res.json({ ok: false, error: 'otc_symbol' })
   const limit = Math.min(500, Math.max(1, Math.floor(num2(req.body?.limit) || 150)))
   if (workerOn()) {
-    const w = await workerCall(`/candles?symbol=${encodeURIComponent(symbol)}&limit=${limit}`, 'GET', null, 45000)
+    const w = await workerCall(`/candles?symbol=${encodeURIComponent(symbol)}&limit=${limit}${req.body?.fresh ? '&fresh=1' : ''}`, 'GET', null, 45000)
     if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
     return res.json({ ok: true, candles: w.candles || [] })
   }
@@ -528,7 +528,7 @@ app.post('/api/otc/live', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
   }
   const w = await ent.p
   if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
-  res.json({ ok: true, candle: w.candle || null, price: w.price ?? null })
+  res.json({ ok: true, candle: w.candle || null, prev: w.prev || null, price: w.price ?? null })
 }))
 
 // অ্যাপের ব্যাজের জন্য: OTC সংযোগ চালু কি না
