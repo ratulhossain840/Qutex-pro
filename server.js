@@ -12,8 +12,14 @@
 import express from 'express'
 import cors from 'cors'
 import crypto from 'node:crypto'
+import dns from 'node:dns'
+import net from 'node:net'
 import { initializeApp, cert } from 'firebase-admin/app'
 import { getFirestore, FieldValue } from 'firebase-admin/firestore'
+
+// Render-এ api.telegram.org-এ "fetch failed" (IPv6/ধীর কানেকশন) এড়াতে: IPv4 আগে + দ্রুত ফলব্যাক
+try { dns.setDefaultResultOrder('ipv4first') } catch { /* পুরোনো Node */ }
+try { net.setDefaultAutoSelectFamilyAttemptTimeout?.(1500) } catch { /* ignore */ }
 
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e))
 
@@ -170,17 +176,23 @@ function verifyInitData(initData, maxAgeSec = 86400) {
 
 // ── Telegram API ──────────────────────────────────────────────────
 async function tg(method, body, token = BOT_TOKEN) {
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
-    })
-    return await res.json()
-  } catch (e) {
-    return { ok: false, error_code: 0, description: String(e?.message || e) }
+  let last = null
+  for (let i = 0; i < 3; i++) {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20000),
+      })
+      return await res.json()
+    } catch (e) {
+      // নেটওয়ার্ক ব্যর্থতা — ৩ বার চেষ্টা (কারণসহ লগ)
+      last = { ok: false, error_code: 0, description: `${e?.message || e}${e?.cause?.code ? ` [${e.cause.code}]` : ''}` }
+      if (i < 2) await new Promise((r) => setTimeout(r, 600 * (i + 1)))
+    }
   }
+  return last
 }
 
 async function send(chatId, text, extra = {}, token = BOT_TOKEN) {
@@ -756,6 +768,8 @@ async function notifyNewPayment(id) {
     if (r.ok) msgs.push({ chatId: a, messageId: r.result.message_id })
   }
   await ref.update({ notified: msgs.length > 0, adminMsgs: msgs, notifyTries: FieldValue.increment(1) })
+  // টেলিগ্রামে পাঠানো না গেলে ২০ মিনিট অপেক্ষা না করে দ্রুত আবার চেষ্টা (সর্বোচ্চ ৬ বার)
+  if (!msgs.length && (p.notifyTries || 0) < 6) setTimeout(() => notifyNewPayment(id).catch(() => {}), 15000)
 }
 
 async function markAdminMessages(p, label) {
@@ -1280,7 +1294,8 @@ app.listen(PORT, async () => {
         if (SEP) want.push([tgA, `${BASE_URL}/webhook-admin/${WH_SECRET}`, 'admin'])
         for (const [fn, url, name] of want) {
           const info = await fn('getWebhookInfo', {})
-          if (info?.ok && info.result?.url !== url) {
+          const bad = info?.ok && (info.result?.url !== url || ((info.result?.pending_update_count || 0) > 3 && info.result?.last_error_message))
+          if (bad) {
             const r = await fn('setWebhook', { url, secret_token: WH_SECRET, allowed_updates: ['message', 'callback_query'] })
             console.log(`Webhook heal (${name}):`, r.ok ? 'reset' : r.description)
           }
