@@ -133,7 +133,15 @@ def normalize(raw):
     dedup = {}
     for c in out:
         dedup[c["time"]] = c
-    return [dedup[k] for k in sorted(dedup)]
+    res = [dedup[k] for k in sorted(dedup)]
+    # Quotex চার্টের মতো ধারাবাহিক ক্যান্ডেল: পরপর মিনিটে open = আগের close (গ্যাপ নেই)
+    for i in range(1, len(res)):
+        a, b = res[i - 1], res[i]
+        if b["time"] - a["time"] == 60:
+            b["open"] = a["close"]
+            b["high"] = max(b["high"], b["open"])
+            b["low"] = min(b["low"], b["open"])
+    return res
 
 
 def parse_instruments(instruments):
@@ -163,6 +171,7 @@ class Engine:
         self.lock = None
         self.client = None
         self.cache = {}
+        self.stray = set()  # get_candles নিজে সাবস্ক্রাইব করে — সেগুলো বন্ধ করতে
         self.live_state = {}  # symbol -> {"used": ts, "cur": candle|None, "price": float|None}
 
     def start(self):
@@ -204,6 +213,7 @@ class Engine:
         c, self.client = self.client, None
         self.cache.clear()
         self.live_state.clear()
+        self.stray.clear()
         if c is not None:
             try:
                 await asyncio.wait_for(c.close(), 10)
@@ -257,13 +267,28 @@ class Engine:
             c = self.client
             if c is None or S["status"] != "connected":
                 raise ConnectionError("not connected")
-            raw = await c.get_candles(symbol, time.time(), 3 * 3600, 60, timeout=25)
+            try:
+                raw = await c.get_candles(symbol, time.time(), 3 * 3600, 60, timeout=15)
+            finally:
+                # pyquotex get_candles স্ট্রিম চালু করে রাখে → টিক জমে মেমরি/CPU খায়; লাইভে না থাকলে বন্ধ
+                if symbol not in self.live_state:
+                    self.stray.add(symbol)
             if raw is None:
                 raise TimeoutError("no candle data")
             return raw
 
     def _live_gc(self, client):
         # ৬০ সেকেন্ড কেউ না চাইলে সাবস্ক্রিপশন বন্ধ (ব্যান্ডউইথ ও ঝুঁকি কমাতে)
+        for sym in list(self.stray):
+            if sym in self.live_state:
+                self.stray.discard(sym)
+                continue
+            try:
+                client.stop_candles_stream(sym)
+            except Exception:  # noqa: BLE001
+                pass
+            client.api.realtime_price[sym] = []
+            self.stray.discard(sym)
         now = time.time()
         for sym in [k for k, v in self.live_state.items() if now - v["used"] > 60]:
             self.live_state.pop(sym, None)
@@ -306,6 +331,8 @@ class Engine:
                     o = cur["close"]
                 elif base and base[-1]["time"] == m:
                     o = base[-1]["open"]
+                elif base and base[-1]["time"] == m - 60:
+                    o = base[-1]["close"]
                 cur = {"time": m, "open": o, "high": max(o, px), "low": min(o, px), "close": px}
                 st["cur"] = cur
             elif m == cur["time"]:
