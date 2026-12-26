@@ -226,7 +226,7 @@ function makeLimiter({ windowMs, max, keyFn }) {
     next()
   }
 }
-const ipLimiter = makeLimiter({ windowMs: 60000, max: 150, keyFn: (req) => 'ip:' + req.ip })
+const ipLimiter = makeLimiter({ windowMs: 60000, max: 600, keyFn: (req) => 'ip:' + req.ip })
 const payLimiter = makeLimiter({ windowMs: 600000, max: 8, keyFn: (req) => 'pay:' + req.uid })
 
 // ── Express ───────────────────────────────────────────────────────
@@ -511,6 +511,16 @@ app.post('/api/otc/candles', ipLimiter, auth, otcLimiter, ah(async (req, res) =>
   }
   candles.sort((a, b) => a.time - b.time)
   res.json({ ok: true, candles })
+}))
+
+// চলমান (forming) ১-মিনিট OTC ক্যান্ডেল — শুধু ওয়ার্কার মোডে
+app.post('/api/otc/live', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  const symbol = String(req.body?.symbol || '').trim()
+  if (!/^[A-Za-z0-9_#./\-]{2,32}$/.test(symbol)) return res.json({ ok: false, error: 'otc_symbol' })
+  if (!workerOn()) return res.json({ ok: false, error: 'otc_nolive' })
+  const w = await workerCall(`/live?symbol=${encodeURIComponent(symbol)}`, 'GET', null, 8000)
+  if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
+  res.json({ ok: true, candle: w.candle || null, price: w.price ?? null })
 }))
 
 // অ্যাপের ব্যাজের জন্য: OTC সংযোগ চালু কি না
