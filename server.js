@@ -277,6 +277,7 @@ app.get('/api/config', ipLimiter, (req, res) => {
     subDays: CFG.subDays,
     freeDaily: CFG.freeDaily,
     links: { channel: CFG.channel, group: CFG.group, chat: CFG.chat },
+    otcWorker: workerOn(),
   })
 })
 
@@ -359,6 +360,31 @@ app.post('/api/promo', ipLimiter, auth, (req, res) => {
 // ── OTC ডেটা প্রক্সি (otcharts.com — Quotex OTC) ──────────────────
 // ইউজারের নিজের otcharts key প্রতিটি রিকোয়েস্টের হেডারে (x-otc-key) আসে।
 // key সার্ভারে সেভ বা লগ হয় না; শুধু otcharts-এ পাঠিয়ে ফেলা হয়।
+// ── OTC ওয়ার্কার (একই কন্টেইনারের ভেতর, 127.0.0.1) ─────────────────
+// OTC_WORKER_URL + WORKER_SECRET থাকলে ইউজারের key লাগে না — সবাই ওয়ার্কারের Quotex সংযোগ থেকে ডেটা পায়।
+const WORKER_URL = (env.OTC_WORKER_URL || '').replace(/\/+$/, '')
+const WORKER_SECRET = (env.WORKER_SECRET || '').trim()
+function workerOn() { return !!WORKER_URL && !!WORKER_SECRET }
+async function workerCall(path, method = 'GET', body = null, ms = 30000) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), ms)
+  try {
+    const r = await fetch(WORKER_URL + path, {
+      method,
+      headers: { 'x-worker-secret': WORKER_SECRET, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    })
+    const d = await r.json().catch(() => null)
+    if (!d || typeof d !== 'object') return { ok: false, error: 'otc_down', message: `worker http ${r.status}` }
+    return d
+  } catch (e) {
+    return { ok: false, error: 'otc_down', message: e?.name === 'AbortError' ? 'timeout' : 'unreachable' }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 const OTC_BASE = (env.OTC_BASE_URL || 'https://otcharts.com').replace(/\/+$/, '')
 const OTC_VENUE = 'quotex'
 const otcLimiter = makeLimiter({ windowMs: 60000, max: 90, keyFn: (req) => 'otc:' + req.uid })
@@ -414,6 +440,11 @@ const num2 = (v) => { const n = typeof v === 'number' ? v : parseFloat(v); retur
 
 // key যাচাই — usage কল ফ্রি (কোটা খরচ হয় না)
 app.post('/api/otc/test', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  if (workerOn()) {
+    const st = await workerCall('/status', 'GET', null, 10000)
+    if (st.status === 'connected') return res.json({ ok: true, plan: 'Quotex OTC (সার্ভার)', quota: null, pairs: st.openPairs })
+    return res.json({ ok: false, error: 'otc_down', message: `${st.status || 'unreachable'} ${st.error || st.message || ''}`.trim() })
+  }
   const key = otcKeyOf(req)
   if (!key) return res.json({ ok: false, error: 'otc_nokey' })
   const r = await otcGet(key, '/v1/usage', null, 0)
@@ -430,6 +461,14 @@ app.post('/api/otc/test', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
 
 // OTC পেয়ার তালিকা (নাম অটো)
 app.post('/api/otc/symbols', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  if (workerOn()) {
+    const w = await workerCall('/symbols', 'GET', null, 15000)
+    if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
+    return res.json({
+      ok: true,
+      symbols: (w.symbols || []).map((i) => ({ symbol: i.symbol, name: i.name, payout: num2(i.payout) > 0 ? num2(i.payout) : null, open: !!i.open, isOtc: true })),
+    })
+  }
   const key = otcKeyOf(req)
   if (!key) return res.json({ ok: false, error: 'otc_nokey' })
   const r = await otcGet(key, '/v1/symbols', { venue: OTC_VENUE }, 5 * 60000)
@@ -448,11 +487,16 @@ app.post('/api/otc/symbols', ipLimiter, auth, otcLimiter, ah(async (req, res) =>
 
 // OTC ক্যান্ডেল (পুরোনো → নতুন, UTC সেকেন্ড)
 app.post('/api/otc/candles', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
-  const key = otcKeyOf(req)
-  if (!key) return res.json({ ok: false, error: 'otc_nokey' })
   const symbol = String(req.body?.symbol || '').trim()
   if (!/^[A-Za-z0-9_#./\-]{2,32}$/.test(symbol)) return res.json({ ok: false, error: 'otc_symbol' })
   const limit = Math.min(500, Math.max(1, Math.floor(num2(req.body?.limit) || 150)))
+  if (workerOn()) {
+    const w = await workerCall(`/candles?symbol=${encodeURIComponent(symbol)}&limit=${limit}`, 'GET', null, 45000)
+    if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
+    return res.json({ ok: true, candles: w.candles || [] })
+  }
+  const key = otcKeyOf(req)
+  if (!key) return res.json({ ok: false, error: 'otc_nokey' })
   // ছোট ক্যাশ: একই ক্যান্ডেল দ্বিতীয়বার চাইলে কোটা খরচ হয় না
   const r = await otcGet(key, '/v1/candles', { venue: OTC_VENUE, symbol, tf: 60, limit }, 4000)
   if (!r.ok) return res.json(r)
@@ -468,6 +512,114 @@ app.post('/api/otc/candles', ipLimiter, auth, otcLimiter, ah(async (req, res) =>
   candles.sort((a, b) => a.time - b.time)
   res.json({ ok: true, candles })
 }))
+
+// অ্যাপের ব্যাজের জন্য: OTC সংযোগ চালু কি না
+app.post('/api/otc/status', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  if (!workerOn()) return res.json({ ok: true, worker: false })
+  const st = await workerCall('/status', 'GET', null, 8000)
+  res.json({ ok: true, worker: true, status: st.status || 'unreachable', openPairs: st.openPairs ?? null, since: st.since ?? null })
+}))
+
+// ── Quotex সেশন সংরক্ষণ (Firestore, এনক্রিপ্টেড) ────────────────────
+// Render ফ্রি ডিস্ক রিস্টার্টে মুছে যায়; সেশন (টোকেন+কুকি) Firestore-এ রাখলে বারবার লগইন/PIN লাগে না।
+const sessKey = () => crypto.createHash('sha256').update('otc-session|' + WORKER_SECRET).digest()
+const sha = (t) => crypto.createHash('sha256').update(String(t)).digest('hex')
+function sealSession(text) {
+  const iv = crypto.randomBytes(12)
+  const c = crypto.createCipheriv('aes-256-gcm', sessKey(), iv)
+  const enc = Buffer.concat([c.update(String(text), 'utf8'), c.final()])
+  return Buffer.concat([iv, c.getAuthTag(), enc]).toString('base64')
+}
+function openSession(b64) {
+  const b = Buffer.from(String(b64), 'base64')
+  const d = crypto.createDecipheriv('aes-256-gcm', sessKey(), b.subarray(0, 12))
+  d.setAuthTag(b.subarray(12, 28))
+  return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8')
+}
+const otcSessRef = () => db.collection('system').doc('otc_session')
+let otcSessHash = ''
+async function otcRestoreSession() {
+  for (let i = 0; i < 25; i++) { // ওয়ার্কার HTTP চালু হওয়া পর্যন্ত অপেক্ষা
+    const st = await workerCall('/status', 'GET', null, 4000)
+    if (st.status) break
+    await sleep(2000)
+  }
+  let data = ''
+  try {
+    const d = await otcSessRef().get()
+    if (d.exists && d.data().blob) data = openSession(d.data().blob)
+  } catch (e) { console.error('otc session restore error:', e?.message) }
+  const r = await workerCall('/session', 'POST', { data }, 10000)
+  otcSessHash = sha(data)
+  console.log('OTC session restore:', data ? (r.ok ? 'ফেরত দেওয়া হয়েছে' : 'ব্যর্থ') : 'কিছু সংরক্ষিত ছিল না')
+}
+async function otcSaveSession() {
+  const w = await workerCall('/session', 'GET', null, 8000)
+  if (!w.ok || !w.data) return
+  const h = sha(w.data)
+  if (h === otcSessHash) return
+  await otcSessRef().set({ blob: sealSession(w.data), at: FieldValue.serverTimestamp() })
+  otcSessHash = h
+}
+
+// ── অ্যাডমিনকে জানানো: সংযোগ হলে / কাটলে / PIN লাগলে ──────────────
+let otcLast = ''
+let otcFails = 0
+async function otcMonitorTick() {
+  if (!workerOn()) return
+  const r = await workerCall('/status', 'GET', null, 8000)
+  let cur
+  if (!r.status) { if (++otcFails < 3) return; cur = 'unreachable' } else { otcFails = 0; cur = r.status }
+  if (cur === 'connecting' || cur === 'starting') return
+  if (cur === 'connected') otcSaveSession().catch((e) => console.error('otc session save error:', e?.message))
+  if (cur === otcLast) return
+  otcLast = cur
+  const msgs = {
+    connected: `✅ <b>OTC লাইভ</b>\nQuotex (${esc(r.email)}) সংযুক্ত। খোলা OTC পেয়ার: ${esc(r.openPairs)}`,
+    pin_required: `🔐 <b>Quotex PIN লাগবে</b>\n${esc(r.pinPrompt || 'ইমেইলে একটি কোড গেছে')}\nকোডটি এভাবে পাঠান:\n<code>/otcpin 123456</code>`,
+    disconnected: `⚠️ <b>OTC বন্ধ</b> — Quotex সংযোগ কেটেছে, নিজে আবার চেষ্টা করছে।\nকারণ: ${esc(r.error || '—')}\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)`,
+    no_credentials: '⚠️ <b>OTC:</b> Quotex লগইন তথ্য নেই।\n<code>/otclogin email password</code> পাঠান।',
+    unreachable: '⚠️ <b>OTC ওয়ার্কার</b> সাড়া দিচ্ছে না (রিয়েল মার্কেট ঠিকঠাক চলছে)।',
+  }
+  if (!msgs[cur]) return
+  for (const a of ADMIN_IDS) await sendA(a, msgs[cur]).catch(() => {})
+}
+
+// অ্যাডমিন কমান্ড: /otcstatus /otcpin /otclogin /otcssid /otcreconnect
+async function otcCommand(m, text, viaAdmin) {
+  const say = (t) => (viaAdmin ? sendA : send)(m.chat.id, t)
+  const wipe = () => Promise.resolve((viaAdmin ? tgA : tg)('deleteMessage', { chat_id: m.chat.id, message_id: m.message_id })).catch(() => {})
+  if (!workerOn()) { await say('⚠️ OTC ওয়ার্কার চালু নেই (WORKER_SECRET / QUOTEX_EMAIL ENV দেখুন)।'); return }
+  const [cmdRaw, ...rest] = text.split(/\s+/)
+  const cmd = cmdRaw.replace(/@\w+$/, '').toLowerCase()
+  if (cmd === '/otcstatus') {
+    const st = await workerCall('/status', 'GET', null, 8000)
+    if (!st.status) { await say('⚠️ ওয়ার্কার সাড়া দিচ্ছে না।'); return }
+    const icon = st.status === 'connected' ? '🟢' : st.status === 'pin_required' ? '🔐' : '🔴'
+    await say(`${icon} <b>OTC</b>: ${esc(st.status)}\nঅ্যাকাউন্ট: ${esc(st.email || '—')} (${esc(st.mode)})\nখোলা OTC পেয়ার: ${esc(st.openPairs)}/${esc(st.pairs)}\nশেষ ক্যান্ডেল: ${st.lastCandleAgo == null ? '—' : st.lastCandleAgo + 's আগে'}${st.error ? '\nসমস্যা: ' + esc(st.error) : ''}`)
+    return
+  }
+  if (cmd === '/otcreconnect') { const r = await workerCall('/reconnect', 'POST', {}, 8000); await say(r.ok ? '🔄 আবার সংযোগের চেষ্টা শুরু হলো।' : '⚠️ ব্যর্থ'); return }
+  if (cmd === '/otcpin') {
+    const r = await workerCall('/pin', 'POST', { code: rest[0] || '' }, 8000)
+    await wipe()
+    await say(r.ok ? '✅ PIN পাঠানো হয়েছে, সংযোগ হলে জানাব।' : r.error === 'no_pin_needed' ? 'ℹ️ এখন PIN লাগছে না।' : '⚠️ কোড ঠিক নেই (শুধু সংখ্যা, ৪–৮ ডিজিট)।')
+    return
+  }
+  if (cmd === '/otclogin') {
+    const email = rest[0] || ''
+    const password = rest.slice(1).join(' ')
+    const r = await workerCall('/login', 'POST', { email, password }, 8000)
+    await wipe() // পাসওয়ার্ডসহ মেসেজ চ্যাট থেকে মুছে ফেলা হয়
+    await say(r.ok ? '✅ লগইন তথ্য নেওয়া হয়েছে (মেসেজ মুছে দিয়েছি)। সংযোগের ফল জানাব।' : '⚠️ ফরম্যাট: /otclogin email password')
+    return
+  }
+  if (cmd === '/otcssid') {
+    const r = await workerCall('/ssid', 'POST', { ssid: rest.join('') }, 8000)
+    await wipe()
+    await say(r.ok ? '✅ SSID নেওয়া হয়েছে (মেসেজ মুছে দিয়েছি)। সংযোগের ফল জানাব।' : '⚠️ আগে /otclogin দিয়ে ইমেইল দিন, তারপর /otcssid টোকেন।')
+  }
+}
 
 // ── USDT অন-চেইন যাচাই (BSC) ─────────────────────────────────────
 async function verifyUsdt(txHash, expectUsdt) {
@@ -922,6 +1074,8 @@ async function onMessage(m, viaAdmin = false) {
   const text = String(m.text || '').trim()
   const isAdmin = ADMIN_IDS.includes(from)
 
+  if (isAdmin && /^\/otc(status|pin|login|ssid|reconnect)(@\w+)?(\s|$)/i.test(text)) { await otcCommand(m, text, viaAdmin); return }
+
   // অ্যাডমিন বট: শুধু অ্যাডমিন প্যানেল
   if (viaAdmin) {
     if (!/^\/(start|admin|panel)(@\w+)?(\s|$)/.test(text)) return
@@ -1088,6 +1242,11 @@ app.listen(PORT, async () => {
     console.warn('⚠️ PUBLIC_URL/RENDER_EXTERNAL_URL (https) নেই — webhook সেট হয়নি, অ্যাডমিন বাটন কাজ করবে না')
   }
 
+  if (workerOn()) {
+    otcRestoreSession().catch((e) => console.error('otc restore error:', e?.message))
+    setTimeout(otcMonitorTick, 25000)
+    setInterval(otcMonitorTick, 60000).unref?.()
+  }
   setTimeout(expiryJob, 15000)
   setInterval(expiryJob, 5 * 60 * 1000)
 
