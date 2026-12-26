@@ -21,7 +21,7 @@ import {
   tgReady, tgUserLang, inTelegram, haptic, openLink, store, KEYS,
   loadGeminiKeys, saveGeminiKeys, loadTwelveKey, saveTwelveKey,
   loadOtcKey, saveOtcKey, loadOtcList, saveOtcList, clearOtcList, testOtcKey, fetchOtcMarkets, isOtcSymbol,
-  loadOtcWorker, saveOtcWorker, fetchOtcStatus,
+  loadOtcWorker, saveOtcWorker, fetchOtcStatus, fetchOtcLive,
   getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
 } from './api'
 import { t, tErr, fmt, LANGS } from './i18n'
@@ -111,6 +111,7 @@ export default function App() {
   })
   const activeKey = market.otc ? (otcReady ? 'otc' : '') : tdKey
   const [candles, setCandles] = useState([])
+  const [live, setLive] = useState(null)
   const [sig, setSig] = useState(() => (restoredRef.current && restoredRef.current.sig) || null)
   const [ghost, setGhost] = useState(() => (restoredRef.current && restoredRef.current.ghost) || null)
   const [ghostBusy, setGhostBusy] = useState(false)
@@ -208,14 +209,22 @@ export default function App() {
     if (bank.lockUntil && bank.lockUntil <= now) setBank((b) => ({ ...b, lockUntil: 0 }))
   }, [now]) // eslint-disable-line
 
-  // ── OTC পেয়ার তালিকা: key থাকলে অ্যাপ খুললে (৬ ঘণ্টার বেশি পুরোনো হলে) নতুন করে আনে ──
+  // ── OTC পেয়ার তালিকা/পেআউট: সার্ভার-মোডে প্রতি ৬০ সেকেন্ডে তাজা (সব ডিভাইসে একই %); key-মোডে ৬ ঘণ্টা ──
   useEffect(() => {
-    if (!otcReady || boot !== 'ok') return
+    if (!otcReady || boot !== 'ok') return undefined
+    const refresh = async () => {
+      if (document.hidden || document.activeElement?.tagName === 'SELECT') return // ড্রপডাউন খোলা থাকলে বন্ধ করে দেবে না
+      const r = await fetchOtcMarkets(otcKey)
+      if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list) }
+    }
     const c = loadOtcList()
-    // সার্ভার-মোডে খোলা/বন্ধ পেয়ার বদলায় → ১০ মিনিট; key-মোডে কোটা বাঁচাতে ৬ ঘণ্টা
-    const ttl = otcWorker ? 10 * 60 * 1000 : 6 * 3600 * 1000
-    if (c.list.length && Date.now() - c.at < ttl) return
-    ;(async () => { const r = await fetchOtcMarkets(otcKey); if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list) } })()
+    const ttl = otcWorker ? 45 * 1000 : 6 * 3600 * 1000
+    if (!c.list.length || Date.now() - c.at >= ttl) refresh()
+    if (!otcWorker) return undefined
+    const h = setInterval(refresh, 60000)
+    const vis = () => { if (!document.hidden) refresh() }
+    document.addEventListener('visibilitychange', vis)
+    return () => { clearInterval(h); document.removeEventListener('visibilitychange', vis) }
   }, [otcReady, otcWorker, otcKey, boot])
 
   // ── OTC উপলব্ধ না থাকলে (key নেই, সার্ভারেও নেই) রিয়েল মার্কেটে ফিরে যায় ──
@@ -234,6 +243,39 @@ export default function App() {
     const h = setInterval(loadOtcSt, 60000)
     return () => clearInterval(h)
   }, [otcWorker, boot, market.otc, showSettings]) // eslint-disable-line
+
+  // ── OTC লাইভ ক্যান্ডেল: প্রতি ~১.৫ সেকেন্ডে চলমান ক্যান্ডেল; নতুন মিনিট শুরু হলে বন্ধ ক্যান্ডেল রিফ্রেশ ──
+  const liveMinRef = useRef(0)
+  useEffect(() => {
+    setLive(null)
+    liveMinRef.current = 0
+    if (!(market.otc && otcWorker) || boot !== 'ok') return undefined
+    let stop = false
+    let busy = false
+    const sym = market.td
+    const tick = async () => {
+      if (busy || document.hidden) return
+      busy = true
+      try {
+        const r = await fetchOtcLive(sym.replace(/^otc:/, ''))
+        if (stop || !r.ok || !r.candle) return
+        setLive(r.candle)
+        if (liveMinRef.current && r.candle.time > liveMinRef.current) {
+          const m = r.candle.time
+          setTimeout(async () => {
+            if (stop) return
+            const c = await fetchCandles(sym, 'otc', { size: 150 })
+            if (!stop && c.ok) setCandles(closedCandles(c.candles))
+          }, 1500)
+          liveMinRef.current = m
+        }
+        if (!liveMinRef.current) liveMinRef.current = r.candle.time
+      } finally { busy = false }
+    }
+    tick()
+    const h = setInterval(tick, 1500)
+    return () => { stop = true; clearInterval(h) }
+  }, [market.td, market.otc, otcWorker, boot]) // eslint-disable-line
 
   // ── মার্কেট বদলালে চার্ট লোড (১টি ক্রেডিট) ──
   useEffect(() => {
@@ -573,7 +615,9 @@ export default function App() {
       {/* ── TradingView লাইভ চার্ট (আসল ক্যান্ডেল) — OTC-তে TradingView নেই, নিচের চার্টে দেখুন ── */}
       {market.otc ? (
         <div style={{ margin: '10px 12px 0', padding: '10px 12px', borderRadius: 8, background: C.panel, border: `1px solid ${C.border}`, color: C.muted, fontSize: 11.5, lineHeight: 1.6 }}>
-          {L('otc.chartNote')}
+          {otcWorker && live
+            ? <span style={{ color: C.green, fontWeight: 700 }}>{L('otc.liveChart', { p: String(+(+live.close).toPrecision(7)) })}</span>
+            : L('otc.chartNote')}
         </div>
       ) : (
         <div style={{ height: '34vh', minHeight: 230, background: '#0d1117', marginTop: 10 }}>
@@ -593,7 +637,7 @@ export default function App() {
             <span style={{ fontSize: 10, color: C.muted, fontWeight: 700 }}>{L('ghost.title')}</span>
             {ghostBusy && <span style={{ fontSize: 10, color: C.gold }}>{L('ghost.thinking')}</span>}
           </div>
-          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} lang={lang} height={230} />
+          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} live={market.otc ? live : null} lang={lang} height={230} />
           {ghost && (
             <div style={{ marginTop: 8, fontSize: 11, color: '#aab', lineHeight: 1.5, textAlign: 'center' }}>
               {ghost.reason}
@@ -685,6 +729,12 @@ export default function App() {
               )}
 
               {late && <div style={{ textAlign: 'center', color: C.red, fontWeight: 800, fontSize: 12, marginBottom: 8 }}>{L('sig.late')}</div>}
+
+              {dir && ghost?.ok && ghost.agrees === false && (
+                <div style={{ textAlign: 'center', color: C.red, fontWeight: 800, fontSize: 12, marginBottom: 8, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.red}`, background: 'rgba(246,70,93,0.08)', lineHeight: 1.5 }}>
+                  {L('sig.conflict')}
+                </div>
+              )}
 
               {sig && !dir && sig.reason && !scanning && (
                 <div style={{ textAlign: 'center', color: C.muted, fontSize: 12, marginBottom: 8 }}>{L(`why.${sig.reason}`)}</div>
