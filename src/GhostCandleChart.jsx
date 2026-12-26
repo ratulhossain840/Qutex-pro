@@ -37,7 +37,7 @@ const hhmm = (sec) => {
  * @param frvp      analyzeVolumeProfile() ফলাফল | null
  * @param lang      'bn' | 'en'
  */
-export default function GhostCandleChart({ candles, predicted, frvp, lang = 'bn', height = 230 }) {
+export default function GhostCandleChart({ candles, predicted, frvp, live = null, lang = 'bn', height = 230 }) {
   const wrapRef = useRef(null)
   const canvasRef = useRef(null)
   const chartRef = useRef(null)
@@ -199,13 +199,26 @@ export default function GhostCandleChart({ candles, predicted, frvp, lang = 'bn'
     dirtyRef.current = true
   }, [candles, height])
 
+  // ── চলমান (লাইভ) ক্যান্ডেল — শুধু বন্ধ ক্যান্ডেলের পরের সময় হলে ──
+  const closedT = candles && candles.length ? candleTime(candles[candles.length - 1]) : 0
+  useEffect(() => {
+    const s = realRef.current
+    if (!s || !live || !closedT) return
+    const o = +live.open, h = +live.high, l = +live.low, c = +live.close
+    if (!(live.time > closedT) || ![o, h, l, c].every(Number.isFinite)) return
+    try { s.update({ time: live.time, open: o, high: h, low: l, close: c }) } catch { /* পুরোনো সময় — উপেক্ষা */ }
+    dirtyRef.current = true
+  }, [live, closedT, candles])
+
   // ── Ghost ক্যান্ডেল ─────────────────────────────────────
   useEffect(() => {
     const g = ghostRef.current
     if (!g) return
     if (!predicted || !predicted.length || !candles || !candles.length) { g.setData([]); return }
-    const lastT = candleTime(candles[candles.length - 1])
+    let lastT = candleTime(candles[candles.length - 1])
     if (!lastT) { g.setData([]); return }
+    // লাইভ ক্যান্ডেল চলমান থাকলে ghost তার পরের ক্যান্ডেল থেকে শুরু (ওভারল্যাপ এড়াতে)
+    if (live && live.time === lastT + 60) lastT = live.time
     const pts = predicted.filter(Boolean).map((p, i) => {
       const up = p.close >= p.open
       return {
@@ -217,7 +230,7 @@ export default function GhostCandleChart({ candles, predicted, frvp, lang = 'bn'
       }
     })
     g.setData(pts)
-  }, [predicted, candles, height])
+  }, [predicted, candles, height, live?.time])
 
   // ── FRVP লাইন (POC, VAH, VAL, সাপোর্ট, রেজিস্ট্যান্স) ──
   useEffect(() => {
