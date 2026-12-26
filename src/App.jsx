@@ -21,6 +21,7 @@ import {
   tgReady, tgUserLang, inTelegram, haptic, openLink, store, KEYS,
   loadGeminiKeys, saveGeminiKeys, loadTwelveKey, saveTwelveKey,
   loadOtcKey, saveOtcKey, loadOtcList, saveOtcList, clearOtcList, testOtcKey, fetchOtcMarkets, isOtcSymbol,
+  loadOtcWorker, saveOtcWorker, fetchOtcStatus,
   getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
 } from './api'
 import { t, tErr, fmt, LANGS } from './i18n'
@@ -30,7 +31,7 @@ const C = {
   bg: '#0b0e11', card: '#141820', panel: '#1a1f2e', border: '#2b3139',
   text: '#e0e0e0', muted: '#7a8190', green: '#0ecb81', red: '#f6465d', gold: '#f3ba2f', blue: '#60a5fa',
 }
-const APP_BUILD = 'b13-otc-2026-12-25'
+const APP_BUILD = 'b14-otc-worker-2026-12-26'
 const GEN_SEC = 50 // মিনিটের এই সেকেন্ডে বাটন চাপা/অটো চালু
 const REVEAL_SEC = 54 // এই সেকেন্ডে তাজা ডেটা নিয়ে বিশ্লেষণ → ~৫৫ সেকেন্ডে সিগনাল দেখায়
 const DAILY_TARGET_PCT = 10
@@ -89,10 +90,13 @@ export default function App() {
   const [otcKey, setOtcKey] = useState(loadOtcKey)
   const [draftOtc, setDraftOtc] = useState('')
   const [otcTest, setOtcTest] = useState(null)
-  const [otcMarkets, setOtcMarkets] = useState(() => (loadOtcKey() ? loadOtcList().list : []))
+  const [otcWorker, setOtcWorker] = useState(loadOtcWorker) // সার্ভারের নিজস্ব OTC সংযোগ থাকলে ইউজারের key লাগে না
+  const [otcSt, setOtcSt] = useState(null)
+  const otcReady = otcWorker || !!otcKey
+  const [otcMarkets, setOtcMarkets] = useState(() => (loadOtcKey() || loadOtcWorker() ? loadOtcList().list : []))
   const marketsAll = useMemo(() => [...allMarkets, ...otcMarkets], [otcMarkets])
   // যে মার্কেটের জন্য যে key লাগে: OTC → otcharts key, বাকি → Twelve Data key
-  const keyFor = (sym) => (isOtcSymbol(sym) ? otcKey : tdKey)
+  const keyFor = (sym) => (isOtcSymbol(sym) ? (otcReady ? 'otc' : '') : tdKey)
   const [gKeys, setGKeys] = useState(loadGeminiKeys)
   const [draftG, setDraftG] = useState(() => { const k = loadGeminiKeys(); return [k[0] || '', k[1] || '', k[2] || '', k[3] || ''] })
   const [draftTd, setDraftTd] = useState('')
@@ -102,10 +106,10 @@ export default function App() {
 
   const [market, setMarket] = useState(() => {
     const saved = store.get('qx_market', '')
-    const cachedOtc = loadOtcKey() ? loadOtcList().list : []
+    const cachedOtc = loadOtcKey() || loadOtcWorker() ? loadOtcList().list : []
     return [...allMarkets, ...cachedOtc].find((m) => m.td === saved) || allMarkets[0]
   })
-  const activeKey = market.otc ? otcKey : tdKey
+  const activeKey = market.otc ? (otcReady ? 'otc' : '') : tdKey
   const [candles, setCandles] = useState([])
   const [sig, setSig] = useState(() => (restoredRef.current && restoredRef.current.sig) || null)
   const [ghost, setGhost] = useState(() => (restoredRef.current && restoredRef.current.ghost) || null)
@@ -162,7 +166,11 @@ export default function App() {
     ;(async () => {
       if (!inTelegram()) { setBootErr('unauthorized'); setBoot('error'); return }
       const [cfg, okMe] = await Promise.all([getConfig(), loadMe()])
-      if (cfg.ok) setConfig(cfg)
+      if (cfg.ok) {
+        setConfig(cfg)
+        const w = !!cfg.otcWorker
+        saveOtcWorker(w); setOtcWorker(w)
+      }
       setBoot(okMe ? 'ok' : 'error')
     })()
     warmUp(loadGeminiKeys())
@@ -202,11 +210,30 @@ export default function App() {
 
   // ── OTC পেয়ার তালিকা: key থাকলে অ্যাপ খুললে (৬ ঘণ্টার বেশি পুরোনো হলে) নতুন করে আনে ──
   useEffect(() => {
-    if (!otcKey || boot !== 'ok') return
+    if (!otcReady || boot !== 'ok') return
     const c = loadOtcList()
-    if (c.list.length && Date.now() - c.at < 6 * 3600 * 1000) return
+    // সার্ভার-মোডে খোলা/বন্ধ পেয়ার বদলায় → ১০ মিনিট; key-মোডে কোটা বাঁচাতে ৬ ঘণ্টা
+    const ttl = otcWorker ? 10 * 60 * 1000 : 6 * 3600 * 1000
+    if (c.list.length && Date.now() - c.at < ttl) return
     ;(async () => { const r = await fetchOtcMarkets(otcKey); if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list) } })()
-  }, [otcKey, boot])
+  }, [otcReady, otcWorker, otcKey, boot])
+
+  // ── OTC উপলব্ধ না থাকলে (key নেই, সার্ভারেও নেই) রিয়েল মার্কেটে ফিরে যায় ──
+  useEffect(() => {
+    if (boot === 'ok' && market.otc && !otcReady) setMarket(allMarkets[0])
+  }, [otcReady, boot]) // eslint-disable-line
+
+  // ── OTC সার্ভার সংযোগের অবস্থা (OTC মার্কেট বা সেটিংস খোলা থাকলে প্রতি মিনিটে) ──
+  const loadOtcSt = async () => {
+    const r = await fetchOtcStatus()
+    if (r.ok && r.worker) setOtcSt({ status: r.status, openPairs: r.openPairs })
+  }
+  useEffect(() => {
+    if (!otcWorker || boot !== 'ok' || !(market.otc || showSettings)) return undefined
+    loadOtcSt()
+    const h = setInterval(loadOtcSt, 60000)
+    return () => clearInterval(h)
+  }, [otcWorker, boot, market.otc, showSettings]) // eslint-disable-line
 
   // ── মার্কেট বদলালে চার্ট লোড (১টি ক্রেডিট) ──
   useEffect(() => {
@@ -729,6 +756,11 @@ export default function App() {
                 </optgroup>
               ))}
             </select>
+            {market.otc && otcWorker && otcSt && (
+              <div style={{ fontSize: 10.5, textAlign: 'center', color: otcSt.status === 'connected' ? C.green : C.red }}>
+                {otcSt.status === 'connected' ? L('otc.live', { n: otcSt.openPairs ?? 0 }) : L('otc.down')}
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: 8 }}>
               <Btn onClick={() => { if (!activeKey) return; if (secNow >= GEN_SEC) generate(); else setArmed((v) => !v) }} disabled={scanning || !activeKey} style={{ flex: 2, padding: 14, borderRadius: 8, fontWeight: 800, fontSize: 13, background: scanning ? C.panel : armed ? C.gold : C.green, color: scanning ? C.muted : '#000', opacity: activeKey ? 1 : 0.5 }}>
@@ -794,7 +826,17 @@ export default function App() {
             {tdTest?.busy && <div style={{ fontSize: 11, color: C.muted }}>⏳</div>}
             <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.td.hint')}</div>
 
-            <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginTop: 6 }}>{L('set.otc.title')}</div>
+            <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginTop: 6 }}>{otcWorker ? L('set.otc.titleServer') : L('set.otc.title')}</div>
+            {otcWorker ? (
+              <>
+                <div style={{ fontSize: 12, fontWeight: 700, color: otcSt == null ? C.muted : otcSt.status === 'connected' ? C.green : C.red }}>
+                  {otcSt == null ? '⏳' : otcSt.status === 'connected' ? L('otc.live', { n: otcSt.openPairs ?? 0 }) : L('otc.down')}
+                </div>
+                <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.otc.serverHint')}</div>
+                <Btn onClick={async () => { setOtcSt(null); await loadOtcSt(); const r = await fetchOtcMarkets(''); if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list) } }} style={{ padding: '9px 12px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.refresh')}</Btn>
+              </>
+            ) : (
+              <>
             {otcKey && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ color: C.green, fontSize: 12, fontWeight: 700 }}>{L('set.td.saved', { k: otcKey.slice(-5) })}</span>
@@ -817,6 +859,8 @@ export default function App() {
             )}
             {otcTest?.busy && <div style={{ fontSize: 11, color: C.muted }}>⏳</div>}
             <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.otc.hint')}</div>
+              </>
+            )}
 
             <Btn onClick={saveKeys} style={{ padding: 12, borderRadius: 8, background: C.gold, color: '#000', fontWeight: 800, fontSize: 13 }}>{savedMsg ? L('set.saved') : L('common.save')}</Btn>
             <div style={{ fontSize: 10.5, color: C.muted }}>{L('set.privacy')}</div>
