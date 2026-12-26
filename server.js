@@ -513,12 +513,20 @@ app.post('/api/otc/candles', ipLimiter, auth, otcLimiter, ah(async (req, res) =>
   res.json({ ok: true, candles })
 }))
 
+const otcLiveCache = new Map()
 // চলমান (forming) ১-মিনিট OTC ক্যান্ডেল — শুধু ওয়ার্কার মোডে
 app.post('/api/otc/live', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
   const symbol = String(req.body?.symbol || '').trim()
   if (!/^[A-Za-z0-9_#./\-]{2,32}$/.test(symbol)) return res.json({ ok: false, error: 'otc_symbol' })
   if (!workerOn()) return res.json({ ok: false, error: 'otc_nolive' })
-  const w = await workerCall(`/live?symbol=${encodeURIComponent(symbol)}`, 'GET', null, 8000)
+  // একই পেয়ারের একাধিক ইউজারের ১ সেকেন্ডের কল এক করা (ওয়ার্কারে CPU বাঁচে)
+  let ent = otcLiveCache.get(symbol)
+  if (!ent || Date.now() - ent.at > 700) {
+    ent = { at: Date.now(), p: workerCall(`/live?symbol=${encodeURIComponent(symbol)}`, 'GET', null, 8000) }
+    otcLiveCache.set(symbol, ent)
+    if (otcLiveCache.size > 80) otcLiveCache.delete(otcLiveCache.keys().next().value)
+  }
+  const w = await ent.p
   if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
   res.json({ ok: true, candle: w.candle || null, price: w.price ?? null })
 }))
