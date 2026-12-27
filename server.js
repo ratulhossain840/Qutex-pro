@@ -737,7 +737,7 @@ async function otcMonitorTick() {
     if (!otcDownSince) otcDownSince = Date.now()
     if (!otcAsked && Date.now() - otcDownSince > 3 * 60000) {
       otcAsked = true
-      const ask = '🔑 <b>OTC-র জন্য নতুন SSID লাগবে</b>\nপুরোনো SSID-র মেয়াদ সম্ভবত শেষ।\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) আপনার "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) এখানে পাঠান:\n<code>/otcssid টোকেন</code>\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)'
+      const ask = '🔑 <b>OTC-র জন্য নতুন SSID লাগবে</b>\nপুরোনো SSID-র মেয়াদ সম্ভবত শেষ।\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) আপনার "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) টোকেন কপি হলে Quotex ট্যাবটা <b>বন্ধ করুন</b> (লগআউট নয়)\n৪) এখানে পাঠান:\n<code>/otcssid টোকেন</code>\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)'
       for (const a of ADMIN_IDS) await sendA(a, ask).catch(() => {})
     }
   }
@@ -786,7 +786,7 @@ async function otcCommand(m, text, viaAdmin) {
   if (cmd === '/otcssid') {
     const r = await workerCall('/ssid', 'POST', { ssid: rest.join('') }, 8000)
     await wipe()
-    await say(r.ok ? '✅ SSID নেওয়া হয়েছে (মেসেজ মুছে দিয়েছি)। সংযোগের ফল জানাব।' : '⚠️ আগে /otclogin দিয়ে ইমেইল দিন, তারপর /otcssid টোকেন।')
+    await say(r.ok ? '✅ SSID নেওয়া হয়েছে (মেসেজ মুছে দিয়েছি)। এখন Quotex ট্যাবটা বন্ধ করুন (লগআউট নয়) — খোলা থাকলে Quotex টোকেন বাতিল করে। ১–২ মিনিটে ফল জানাব।' : '⚠️ আগে /otclogin দিয়ে ইমেইল দিন, তারপর /otcssid টোকেন।')
   }
 }
 
