@@ -543,6 +543,133 @@ app.post('/api/otc/live', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
   res.json({ ok: true, candle: w.candle || null, prev: w.prev || null, price: w.price ?? null })
 }))
 
+
+// ── ফুটপ্রিন্ট: OTC (ওয়ার্কারের টিক) ও ক্রিপ্টো (Binance আসল ট্রেড) ──────────────────
+const otcFpCache = new Map()
+app.post('/api/otc/footprint', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  const symbol = String(req.body?.symbol || '').trim()
+  if (!/^[A-Za-z0-9_#./\-]{2,32}$/.test(symbol)) return res.json({ ok: false, error: 'otc_symbol' })
+  if (!workerOn()) return res.json({ ok: false, error: 'otc_nolive' })
+  let ent = otcFpCache.get(symbol)
+  if (!ent || Date.now() - ent.at > 900) {
+    ent = { at: Date.now(), p: workerCall(`/fp?symbol=${encodeURIComponent(symbol)}&n=12`, 'GET', null, 12000) }
+    otcFpCache.set(symbol, ent)
+    if (otcFpCache.size > 60) otcFpCache.delete(otcFpCache.keys().next().value)
+  }
+  const w = await ent.p
+  if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down' })
+  res.json({ ok: true, source: 'ticks', step: w.step, sentNow: w.sentNow ?? null, candles: w.candles })
+}))
+
+// Binance (keyless, শুধু পাবলিক মার্কেট ডেটা). প্রতি পেয়ারে একটাই শেয়ার্ড স্টেট; কেউ না দেখলে ২ মিনিটে মুছে যায়।
+const BN_HOSTS = ['https://data-api.binance.vision', 'https://api.binance.com']
+const BN_SYMS = new Set(['BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'LTC', 'DOGE'])
+const bnStates = new Map()
+const BN_WINDOW_MIN = 12
+
+async function bnGet(path) {
+  let err = null
+  for (const h of BN_HOSTS) {
+    try {
+      const r = await fetch(h + path, { signal: AbortSignal.timeout(8000) })
+      if (r.ok) return await r.json()
+      err = new Error(`binance ${r.status}`)
+    } catch (e) { err = e }
+  }
+  throw err || new Error('binance failed')
+}
+
+function niceStep(x) {
+  if (!(x > 0)) return 0.01
+  const k = Math.floor(Math.log10(x))
+  const b = x / 10 ** k
+  const n = b <= 1.5 ? 1 : b <= 3.5 ? 2 : b <= 7.5 ? 5 : 10
+  return +(n * 10 ** k).toPrecision(6)
+}
+
+async function bnRefresh(st) {
+  const sym = st.sym
+  const kl = await bnGet(`/api/v3/klines?symbol=${sym}&interval=1m&limit=${BN_WINDOW_MIN + 2}`)
+  st.klines = kl.map((k) => ({
+    time: Math.floor(k[0] / 1000), open: +k[1], high: +k[2], low: +k[3], close: +k[4],
+    vol: +k[5], takerBuy: +k[9],
+  }))
+  if (!st.step) {
+    const rs = st.klines.map((k) => k.high - k.low).filter((x) => x > 0).sort((a, b) => a - b)
+    st.step = niceStep((rs[Math.floor(rs.length / 2)] || st.klines.at(-1).close * 0.0005) / 8)
+  }
+  const add = (t) => {
+    const m = Math.floor(t.T / 60000) * 60
+    const idx = Math.floor(+t.p / st.step)
+    const rec = st.min.get(m) || new Map()
+    st.min.set(m, rec)
+    const cell = rec.get(idx) || [0, 0]
+    rec.set(idx, cell)
+    // m=true → ক্রেতা মেকার = টেকার বিক্রি (সেলার আক্রমণকারী); m=false → টেকার ক্রয়
+    if (t.m) cell[1] += +t.q
+    else cell[0] += +t.q
+    st.lastId = Math.max(st.lastId, t.a)
+  }
+  if (!st.lastId) {
+    // প্রথমবার: সর্বশেষ ট্রেড থেকে পেছনে হেঁটে উইন্ডোর শুরু পর্যন্ত (সর্বোচ্চ ১২ রিকোয়েস্ট)
+    const since = (Math.floor(Date.now() / 60000) - BN_WINDOW_MIN + 1) * 60000
+    let page = await bnGet(`/api/v3/aggTrades?symbol=${sym}&limit=1000`)
+    const all = [...page]
+    for (let i = 0; i < 11 && page.length && page[0].T > since; i++) {
+      const from = Math.max(0, page[0].a - 1000)
+      page = await bnGet(`/api/v3/aggTrades?symbol=${sym}&fromId=${from}&limit=${Math.min(1000, page[0].a - from)}`)
+      if (!page.length) break
+      all.unshift(...page)
+    }
+    st.firstMin = Math.floor(all[0].T / 60000) * 60 // এই মিনিট আংশিক
+    for (const t of all) if (t.T >= since) add(t)
+    st.firstMin = Math.max(st.firstMin, Math.floor(since / 1000))
+  } else {
+    for (let i = 0; i < 6; i++) {
+      const page = await bnGet(`/api/v3/aggTrades?symbol=${sym}&fromId=${st.lastId + 1}&limit=1000`)
+      for (const t of page) add(t)
+      if (page.length < 1000) break
+    }
+  }
+  const cutoff = Math.floor(Date.now() / 1000) - (BN_WINDOW_MIN + 2) * 60
+  for (const k of st.min.keys()) if (k < cutoff) st.min.delete(k)
+  st.at = Date.now()
+}
+
+app.post('/api/fp/crypto', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+  const base = String(req.body?.symbol || '').toUpperCase().split('/')[0]
+  if (!BN_SYMS.has(base)) return res.json({ ok: false, error: 'fp_symbol' })
+  const sym = `${base}USDT`
+  let st = bnStates.get(sym)
+  if (!st) {
+    if (bnStates.size >= 15) bnStates.delete(bnStates.keys().next().value)
+    st = { sym, min: new Map(), lastId: 0, step: 0, klines: [], at: 0, busy: null, used: Date.now(), firstMin: 0 }
+    bnStates.set(sym, st)
+  }
+  st.used = Date.now()
+  try {
+    if (Date.now() - st.at > 1500) {
+      st.busy = st.busy || bnRefresh(st).finally(() => { st.busy = null })
+      await st.busy
+    } else if (st.busy) await st.busy
+  } catch (e) {
+    return res.json({ ok: false, error: 'fp_down', message: String(e?.message || e).slice(0, 80) })
+  }
+  const candles = st.klines.slice(-BN_WINDOW_MIN).map((k) => {
+    const rec = st.min.get(k.time)
+    const partial = k.time <= st.firstMin
+    const levels = rec ? [...rec.entries()].sort((a, b) => a[0] - b[0]).map(([i, v]) => [+(i * st.step).toPrecision(10), +v[0].toFixed(4), +v[1].toFixed(4)]) : []
+    const buy = k.takerBuy
+    const sell = Math.max(0, k.vol - k.takerBuy)
+    return { time: k.time, open: k.open, high: k.high, low: k.low, close: k.close, est: false, partial: partial || !levels.length, step: st.step, levels, buy: +buy.toFixed(4), sell: +sell.toFixed(4), sent: null }
+  })
+  res.json({ ok: true, source: 'binance', step: st.step, sentNow: null, candles })
+}))
+setInterval(() => {
+  const now = Date.now()
+  for (const [k, v] of bnStates) if (now - v.used > 120000) bnStates.delete(k)
+}, 60000).unref?.()
+
 // অ্যাপের ব্যাজের জন্য: OTC সংযোগ চালু কি না
 app.post('/api/otc/status', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
   if (!workerOn()) return res.json({ ok: true, worker: false })
