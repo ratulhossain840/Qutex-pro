@@ -37,7 +37,7 @@ const hhmm = (sec) => {
  * @param frvp      analyzeVolumeProfile() ফলাফল | null
  * @param lang      'bn' | 'en'
  */
-export default function GhostCandleChart({ candles, predicted, frvp, live = null, anchorT = 0, lang = 'bn', height = 230 }) {
+export default function GhostCandleChart({ candles, predicted, frvp, live = null, anchorT = 0, levels = null, lang = 'bn', height = 230 }) {
   const wrapRef = useRef(null)
   const canvasRef = useRef(null)
   const chartRef = useRef(null)
@@ -45,6 +45,7 @@ export default function GhostCandleChart({ candles, predicted, frvp, live = null
   const ghostRef = useRef(null)
   const linesRef = useRef([])
   const frvpRef = useRef(null)
+  const lvlRef = useRef([])
   const dirtyRef = useRef(true)
   const lastTimeRef = useRef(0)
 
@@ -249,6 +250,18 @@ export default function GhostCandleChart({ candles, predicted, frvp, live = null
     if (frvp.support) add(frvp.support.price, 'rgba(14,203,129,0.9)', 'BUY', 1)
     if (frvp.resistance) add(frvp.resistance.price, 'rgba(246,70,93,0.9)', 'SELL', 1)
   }, [frvp, candles, height])
+
+  // ── অতিরিক্ত স্তর (সেশন HVN/LVN ইত্যাদি) ──
+  useEffect(() => {
+    const s = realRef.current
+    if (!s) return
+    for (const l of lvlRef.current) { try { s.removePriceLine(l) } catch { /* ignore */ } }
+    lvlRef.current = []
+    for (const lv of levels || []) {
+      if (!Number.isFinite(lv.price)) continue
+      lvlRef.current.push(s.createPriceLine({ price: lv.price, color: lv.color, lineWidth: 1, lineStyle: 1, axisLabelVisible: false, title: lv.title }))
+    }
+  }, [levels, candles])
 
   const has = candles && candles.length > 0
 
