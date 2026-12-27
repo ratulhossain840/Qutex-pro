@@ -1,7 +1,7 @@
 # FILE: main.py
 # PATH: worker/main.py
 #
-# Quotex OTC ওয়ার্কার — একটি Quotex অ্যাকাউন্টে লগইন করে OTC ক্যান্ডেল/পেয়ার তালিকা দেয়।
+# Quotex ওয়ার্কার — একটি Quotex অ্যাকাউন্টে লগইন করে OTC ও রিয়েল মার্কেটের ক্যান্ডেল, লাইভ টিক ও ফুটপ্রিন্ট দেয়।
 # শুধু 127.0.0.1-এ শোনে (বাইরে থেকে কেউ ঢুকতে পারে না); Node সার্ভার x-worker-secret দিয়ে ডাকে।
 # কোনো ট্রেড করে না — শুধু ডেটা পড়ে। ডেমো (PRACTICE) মোডে চলে।
 #
@@ -144,7 +144,14 @@ def normalize(raw):
             continue
         if t > 10**12:
             t //= 1000
-        out.append({"time": t, "open": o, "high": max(h, o, cl), "low": min(l, o, cl), "close": cl})
+        item = {"time": t, "open": o, "high": max(h, o, cl), "low": min(l, o, cl), "close": cl}
+        try:
+            tk = float(c.get("ticks"))
+            if tk > 0:
+                item["ticks"] = int(tk)  # টিক-সংখ্যা = ভলিউম প্রক্সি (সেশন প্রোফাইলের জন্য)
+        except Exception:  # noqa: BLE001
+            pass
+        out.append(item)
     out.sort(key=lambda x: x["time"])
     dedup = {}
     for c in out:
@@ -203,15 +210,16 @@ def est_levels(c, step):
 
 
 def parse_instruments(instruments):
+    """সব ইনস্ট্রুমেন্ট: OTC (symbol_otc) ও রিয়েল মার্কেট। otc ফ্ল্যাগ দিয়ে আলাদা করা হয়।"""
     pairs = []
     for i in instruments or []:
         try:
             sym = str(i[1])
-            if not sym.endswith("_otc"):
+            if not sym or " " in sym:
                 continue
             name = str(i[2]).replace("\n", " ").strip()
             payout = i[5] if isinstance(i[5], (int, float)) else None
-            pairs.append({"symbol": sym, "name": name, "payout": payout, "open": bool(i[14])})
+            pairs.append({"symbol": sym, "name": name, "payout": payout, "open": bool(i[14]), "otc": sym.endswith("_otc")})
         except Exception:
             continue
     return pairs
@@ -221,16 +229,26 @@ class ReconnectRequested(Exception):
     pass
 
 
+S5_SPAN = 15 * 60  # সেকেন্ড: নতুন মার্কেট বাছলে এত পেছন পর্যন্ত ৫-সেকেন্ড ক্যান্ডেল থেকে ইতিহাস গড়া হয়
+
+
 class Engine:
-    """Quotex সংযোগ আলাদা থ্রেডে (নিজের asyncio লুপ) — যাতে PIN-এর অপেক্ষা HTTP আটকায় না।"""
+    """Quotex সংযোগ আলাদা থ্রেডে (নিজের asyncio লুপ) — যাতে PIN-এর অপেক্ষা HTTP আটকায় না।
+
+    ডেটা-প্রবাহ: Quotex স্ট্রিম → _pump (প্রতি ২৫০ms, রিকোয়েস্ট ছাড়াই) → পেয়ার-ভিত্তিক অবস্থা (live_state)
+    → HTTP /stream (শুধু পড়া, দ্রুত)। অনেক ইউজার একই পেয়ার দেখলেও একটাই স্ট্রিম।
+    """
 
     def __init__(self):
         self.loop = None
         self.lock = None
         self.client = None
-        self.cache = {}
+        self.cache = {}  # symbol -> (time, candles)
+        self.inflight = {}  # symbol -> Task: একই ক্যান্ডেল-ফেচ একবারই চলে
         self.stray = set()  # get_candles নিজে সাবস্ক্রাইব করে — সেগুলো বন্ধ করতে
-        self.live_state = {}  # symbol -> {"used": ts, "cur": candle|None, "price": float|None}
+        self.live_state = {}
+        self.pump_task = None
+        self.s5_off_until = 0.0  # ৫-সেকেন্ড ক্যান্ডেল না পেলে কিছুক্ষণ চেষ্টা বন্ধ (লক আটকানো এড়াতে)
 
     def start(self):
         threading.Thread(target=self._thread, daemon=True, name="quotex").start()
@@ -271,6 +289,12 @@ class Engine:
 
     async def _close(self):
         c, self.client = self.client, None
+        pt, self.pump_task = self.pump_task, None
+        if pt is not None:
+            pt.cancel()
+        for t in list(self.inflight.values()):
+            t.cancel()
+        self.inflight.clear()
         self.cache.clear()
         self.live_state.clear()
         self.stray.clear()
@@ -315,12 +339,13 @@ class Engine:
             raise RuntimeError(f"connect failed: {reason}{extra}")
         instruments = await client.get_instruments()
         pairs = parse_instruments(instruments)
-        if not pairs:
+        if not any(p["otc"] for p in pairs):
             raise RuntimeError("no OTC instruments received")
         self.client = client
         with _lock:
             S["pairs"] = pairs
         set_status("connected")
+        self.pump_task = asyncio.ensure_future(self._pump(client))
         while True:
             await asyncio.sleep(15)
             if RECONNECT.is_set():
@@ -334,13 +359,14 @@ class Engine:
                 with _lock:
                     S["pairs"] = p
 
-    async def _candles(self, symbol):
+    # ── ক্যান্ডেল ইতিহাস ───────────────────────────────────────────────
+    async def _candles(self, symbol, period=60, offset=3 * 3600, timeout=15):
         async with self.lock:
             c = self.client
             if c is None or S["status"] != "connected":
                 raise ConnectionError("not connected")
             try:
-                raw = await c.get_candles(symbol, time.time(), 3 * 3600, 60, timeout=15)
+                raw = await c.get_candles(symbol, time.time(), offset, period, timeout=timeout)
             finally:
                 # pyquotex get_candles স্ট্রিম চালু করে রাখে → টিক জমে মেমরি/CPU খায়; লাইভে না থাকলে বন্ধ
                 if symbol not in self.live_state:
@@ -349,8 +375,281 @@ class Engine:
                 raise TimeoutError("no candle data")
             return raw
 
+    async def _base_fetch(self, symbol):
+        data = normalize(await self._candles(symbol))
+        if data:
+            self.cache[symbol] = (time.time(), data)
+            S["lastCandleAt"] = time.time()
+        return data
+
+    async def _base(self, symbol, fresh=False, max_age=15.0):
+        """১-মিনিটের ইতিহাস: ১৫ সেকেন্ড ক্যাশ; একই সময়ে একাধিক চাইলে একটাই ফেচ; ব্যর্থ হলে (১০ মিনিটের মধ্যে) পুরোনোটা।"""
+        hit = self.cache.get(symbol)
+        if hit and not fresh and time.time() - hit[0] < max_age:
+            return hit[1]
+        t = self.inflight.get(symbol)
+        if t is None or t.done():
+            t = asyncio.ensure_future(self._base_fetch(symbol))
+            t.add_done_callback(lambda f: f.cancelled() or f.exception())  # অব্যবহৃত এরর-সতর্কতা এড়াতে
+            self.inflight[symbol] = t
+        try:
+            return await asyncio.shield(t)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if hit and time.time() - hit[0] < 600:
+                return hit[1]
+            raise
+
+    def candles(self, symbol, fresh=False):
+        """HTTP থ্রেড থেকে ডাকা হয়।"""
+        fut = asyncio.run_coroutine_threadsafe(self._base(symbol, fresh), self.loop)
+        return fut.result(timeout=45)
+
+    # ── লাইভ অবস্থা ────────────────────────────────────────────────────
+    def _new_state(self):
+        now = time.time()
+        return {
+            "used": now, "born": now, "ready": False, "init": asyncio.Lock(),
+            "cur": None, "prev": None, "price": None, "lastTick": 0.0,
+            "fp": {},    # মিনিট -> {"b": {স্তর: [ক্রয়, বিক্রয়]}, "sa": সেন্টিমেন্ট-যোগ, "sn": নমুনা}
+            "bf": {},    # মিনিট -> {স্তর: [ক্রয়, বিক্রয়]} (৫-সেকেন্ড ক্যান্ডেল থেকে গড়া ইতিহাস)
+            "ohlc": {},  # মিনিট -> টিক থেকে গড়া ক্যান্ডেল
+            "step": 0.0, "lp": None, "ld": 0, "t0": None, "first_m": None,
+            "sent": None, "sentAt": 0.0,
+            "rate": 0.0, "rate_n": 0, "rate_t": now, "n5": 10.0,
+            "bf_state": "pending", "scaled": False,
+        }
+
+    async def _touch(self, symbol):
+        c = self.client
+        if c is None or S["status"] != "connected":
+            raise ConnectionError("not connected")
+        st = self.live_state.get(symbol)
+        if st is None:
+            st = self._new_state()
+            self.live_state[symbol] = st
+        st["used"] = time.time()
+        if not st["ready"]:
+            async with st["init"]:
+                if not st["ready"]:
+                    try:
+                        base = await asyncio.wait_for(self._base(symbol), 25)
+                        if not base:
+                            raise ValueError("no candles")
+                    except BaseException:
+                        if self.live_state.get(symbol) is st:
+                            self.live_state.pop(symbol, None)
+                        self.stray.add(symbol)
+                        raise
+                    st["step"] = fp_step(base, base[-1]["close"]) or 0.0001
+                    st["born"] = st["rate_t"] = time.time()
+                    c.start_candles_stream(symbol, 60)
+                    st["ready"] = True
+                    asyncio.ensure_future(self._backfill(symbol, st))
+                    await asyncio.sleep(0.45)  # প্রথম টিকগুলো আসার সুযোগ — প্রথম উত্তরেই চলমান ক্যান্ডেল থাকে
+                    self._drain(c, symbol, st)
+        return st
+
+    async def _pump(self, client):
+        """প্রতি ২৫০ms-এ সব সক্রিয় পেয়ারের টিক টেনে নেয় — কেউ রিকোয়েস্ট না করলেও টিক হারায় না।"""
+        while self.client is client:
+            await asyncio.sleep(0.25)
+            now = time.time()
+            for sym, st in list(self.live_state.items()):
+                if not st["ready"]:
+                    continue
+                try:
+                    self._drain(client, sym, st)
+                    self._rescale(st, now)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("pump %s: %s: %s", sym, type(e).__name__, e)
+
+    def _drain(self, c, symbol, st):
+        buf = c.api.realtime_price.get(symbol)
+        ticks = []
+        if buf:
+            for _ in range(min(len(buf), 3000)):
+                try:
+                    ticks.append(buf.pop(0))  # ws থ্রেডের সাথে নিরাপদ: একটা একটা করে তোলা
+                except IndexError:
+                    break
+        now = time.time()
+        base = self.cache.get(symbol, (0, []))[1]
+        step = st["step"] or 0.0001
+        for t in ticks:
+            try:
+                ts = float(t["time"])
+                px = float(t["price"])
+            except Exception:  # noqa: BLE001
+                continue
+            if ts > 1e12:
+                ts /= 1000.0
+            m = int(ts // 60) * 60
+            cur = st["cur"]
+            if cur is None or m > cur["time"]:
+                o = px
+                if cur is not None:
+                    o = cur["close"]
+                elif base and base[-1]["time"] == m:
+                    o = base[-1]["open"]
+                elif base and base[-1]["time"] == m - 60:
+                    o = base[-1]["close"]
+                if cur is not None:
+                    st["prev"] = dict(cur)  # বন্ধ হওয়া ক্যান্ডেলের চূড়ান্ত রূপ — অ্যাপ এটা দিয়ে মিসিং ক্যান্ডেল পূরণ করে
+                cur = {"time": m, "open": o, "high": max(o, px), "low": min(o, px), "close": px}
+                st["cur"] = cur
+            elif m == cur["time"]:
+                cur["high"] = max(cur["high"], px)
+                cur["low"] = min(cur["low"], px)
+                cur["close"] = px
+            st["price"] = px
+            st["lastTick"] = now
+            if st["t0"] is None:
+                st["t0"] = int(ts // 5) * 5
+            if st["first_m"] is None:
+                st["first_m"] = m
+            # টিক থেকে গড়া মিনিটের ক্যান্ডেল (ইতিহাসে না থাকলে এটাই ভরসা)
+            oh = st["ohlc"].get(m)
+            if oh is None:
+                po = st["ohlc"].get(m - 60)
+                oo = po["close"] if po else px
+                st["ohlc"][m] = {"time": m, "open": oo, "high": max(oo, px), "low": min(oo, px), "close": px}
+            else:
+                oh["high"] = max(oh["high"], px)
+                oh["low"] = min(oh["low"], px)
+                oh["close"] = px
+            # ── ফুটপ্রিন্ট: টিক-নিয়ম (দাম বাড়লে ক্রেতা, কমলে বিক্রেতা, সমান হলে আগের দিক) ──
+            lp = st["lp"]
+            d = st["ld"]
+            if lp is not None:
+                if px > lp:
+                    d = 1
+                elif px < lp:
+                    d = -1
+            st["lp"], st["ld"] = px, d
+            rec = st["fp"].get(m)
+            if rec is None:
+                rec = st["fp"][m] = {"b": {}, "sa": 0, "sn": 0}
+            cell = rec["b"].setdefault(int(px // step), [0.0, 0.0])
+            if d > 0:
+                cell[0] += 1
+            elif d < 0:
+                cell[1] += 1
+            else:
+                cell[0] += 0.5
+                cell[1] += 0.5
+        if ticks:
+            S["lastCandleAt"] = now
+            st["rate_n"] += len(ticks)
+        dt = now - st["rate_t"]
+        if dt >= 10:
+            r = st["rate_n"] / dt
+            st["rate"] = r if not st["rate"] else 0.5 * st["rate"] + 0.5 * r
+            st["rate_n"] = 0
+            st["rate_t"] = now
+        # Quotex ট্রেডার সেন্টিমেন্ট (ক্রয় %): মিনিটের গড় রাখা হয় (একটা মুহূর্তের লাফ নয়)
+        try:
+            rs = (c.api.realtime_sentiment or {}).get(symbol) or {}
+            sb = (rs.get("sentiment") or {}).get("buy")
+            if sb is not None:
+                v = int(round(float(sb)))
+                if v != st["sent"]:
+                    st["sentAt"] = now
+                st["sent"] = v
+                m = int(now // 60) * 60
+                rec = st["fp"].get(m)
+                if rec is None:
+                    rec = st["fp"][m] = {"b": {}, "sa": 0, "sn": 0}
+                rec["sa"] += v
+                rec["sn"] += 1
+        except Exception:  # noqa: BLE001
+            pass
+        for dct in (st["fp"], st["ohlc"], st["bf"]):
+            if len(dct) > FP_KEEP_MIN:
+                for k in sorted(dct)[:-FP_KEEP_MIN]:
+                    dct.pop(k, None)
+
+    def _rescale(self, st, now):
+        """৫-সেকেন্ড ক্যান্ডেল থেকে গড়া ইতিহাসের মাত্রা লাইভ টিক-হারের সাথে মেলানো (একবার)।"""
+        if st["scaled"] or st["bf_state"] != "ok" or now - st["born"] < 45 or st["rate"] <= 0:
+            return
+        st["scaled"] = True
+        f = (st["rate"] * 5.0) / max(st["n5"], 1e-9)
+        if 0.25 < f < 4.0 and abs(f - 1) > 0.15:
+            for cells in st["bf"].values():
+                for v in cells.values():
+                    v[0] *= f
+                    v[1] *= f
+
+    async def _backfill(self, symbol, st):
+        """নতুন মার্কেট বাছলে লাইভ টিক জমার অপেক্ষা না করে: গত ১৫ মিনিটের ৫-সেকেন্ড ক্যান্ডেল থেকে ফুটপ্রিন্ট গড়া।"""
+        st["bf_state"] = "running"
+        c = self.client
+        try:
+            if time.time() < self.s5_off_until:
+                raise ValueError("5s history off")
+            await asyncio.sleep(1.2)  # চার্টের ক্যান্ডেল-ফেচ আগে যাক
+            s5 = normalize(await asyncio.wait_for(self._candles(symbol, 5, S5_SPAN, 6), 40))
+            gaps = sorted(b["time"] - a["time"] for a, b in zip(s5[:-1], s5[1:]))
+            if len(s5) < 24 or not gaps or gaps[len(gaps) // 2] != 5:
+                self.s5_off_until = time.time() + 600
+                raise ValueError("no 5s candles")
+            if self.live_state.get(symbol) is not st:
+                return
+            if st["t0"] is None:
+                st["t0"] = int(time.time() // 5) * 5
+            self._bf_build(st, s5, st["t0"])
+            st["bf_state"] = "ok"
+            log.info("5s backfill %s: %d candles", symbol, len(s5))
+        except Exception as e:  # noqa: BLE001
+            st["bf_state"] = "fail"
+            log.info("5s backfill %s skipped: %s: %s", symbol, type(e).__name__, e)
+            if isinstance(e, (TimeoutError, asyncio.TimeoutError)):
+                self.s5_off_until = max(self.s5_off_until, time.time() + 600)
+        finally:
+            try:  # get_candles ৫-সেকেন্ডে সাবস্ক্রাইব করে ফেলতে পারে — ১-মিনিটে ফিরিয়ে দেওয়া
+                if c is not None and self.client is c and self.live_state.get(symbol) is st:
+                    c.start_candles_stream(symbol, 60)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _bf_build(self, st, s5, t_cut):
+        """৫-সেকেন্ডের প্রতিটি ক্যান্ডেলের পথ (O→L→H→C বা O→H→L→C) ধরে দামের স্তরে ক্রয়/বিক্রয় ভাগ।
+        ওঠার অংশ = ক্রেতা, নামার অংশ = বিক্রেতা — লাইভ টিক-নিয়মের সাথে সামঞ্জস্য রেখে।"""
+        step = st["step"] or 0.0001
+        n5 = max(3.0, min(60.0, (st["rate"] or 2.0) * 5.0))
+        st["n5"] = n5
+        for c in s5:
+            if c["time"] + 5 > t_cut:
+                continue
+            m = int(c["time"] // 60) * 60
+            o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
+            path = [o, l, h, cl] if cl >= o else [o, h, l, cl]
+            segs = [(a, b) for a, b in zip(path[:-1], path[1:]) if a != b]
+            cells = st["bf"].setdefault(m, {})
+            total = sum(abs(b - a) for a, b in segs)
+            if total <= 0:
+                cell = cells.setdefault(int(cl // step), [0.0, 0.0])
+                cell[0] += n5 / 2
+                cell[1] += n5 / 2
+                continue
+            for a, b in segs:
+                w = n5 * abs(b - a) / total
+                lo, hi = (a, b) if a < b else (b, a)
+                span = hi - lo
+                for k in range(int(lo // step), int(hi // step) + 1):
+                    ov = min(hi, (k + 1) * step) - max(lo, k * step)
+                    if ov <= 0:
+                        continue
+                    cell = cells.setdefault(k, [0.0, 0.0])
+                    if b > a:
+                        cell[0] += w * ov / span
+                    else:
+                        cell[1] += w * ov / span
+
     def _live_gc(self, client):
-        # ৬০ সেকেন্ড কেউ না চাইলে সাবস্ক্রিপশন বন্ধ (ব্যান্ডউইথ ও ঝুঁকি কমাতে)
+        # ৬০ সেকেন্ড কেউ না চাইলে সাবস্ক্রিপশন বন্ধ (ব্যান্ডউইথ ও ঝুঁকি কমাতে) — জমানো কিছুই রাখা হয় না
         for sym in list(self.stray):
             if sym in self.live_state:
                 self.stray.discard(sym)
@@ -369,152 +668,89 @@ class Engine:
                 client.api.realtime_price[sym] = []
             except Exception:  # noqa: BLE001
                 pass
+        for sym in [k for k, v in self.cache.items() if now - v[0] > 600 and k not in self.live_state]:
+            self.cache.pop(sym, None)
+        for sym in [k for k, t in self.inflight.items() if t.done()]:
+            self.inflight.pop(sym, None)
 
-    async def _live(self, symbol, base):
-        """চলমান (forming) ১-মিনিট ক্যান্ডেল: সাবস্ক্রাইব → টিক পড়া → মিনিটের OHLC।"""
-        c = self.client
-        if c is None or S["status"] != "connected":
-            raise ConnectionError("not connected")
-        st = self.live_state.get(symbol)
-        if st is None:
-            st = {"used": time.time(), "cur": None, "price": None, "fp": {}, "step": 0.0, "lp": None, "ld": 0, "sent": None, "first_m": None}
-            self.live_state[symbol] = st
-            c.start_candles_stream(symbol, 60)
-            await asyncio.sleep(0.4)
-        st["used"] = time.time()
-        buf = c.api.realtime_price.get(symbol)
-        ticks = []
-        while buf:
-            ticks.append(buf.pop(0))  # ws থ্রেডের সাথে নিরাপদ: একটা একটা করে তোলা
-        for t in ticks:
-            try:
-                ts = float(t["time"])
-                px = float(t["price"])
-            except Exception:  # noqa: BLE001
-                continue
-            if ts > 1e12:
-                ts /= 1000.0
-            m = int(ts // 60) * 60
-            cur = st["cur"]
-            if cur is None or m > cur["time"]:
-                # নতুন মিনিট: ইতিহাসে ওই মিনিটের ক্যান্ডেল থাকলে তার open ব্যবহার
-                o = px
-                if cur is not None:
-                    o = cur["close"]
-                elif base and base[-1]["time"] == m:
-                    o = base[-1]["open"]
-                elif base and base[-1]["time"] == m - 60:
-                    o = base[-1]["close"]
-                if cur is not None:
-                    st["prev"] = dict(cur)  # বন্ধ হওয়া ক্যান্ডেলের চূড়ান্ত রূপ — অ্যাপ এটা দিয়ে মিসিং ক্যান্ডেল পূরণ করে
-                cur = {"time": m, "open": o, "high": max(o, px), "low": min(o, px), "close": px}
-                st["cur"] = cur
-            elif m == cur["time"]:
-                cur["high"] = max(cur["high"], px)
-                cur["low"] = min(cur["low"], px)
-                cur["close"] = px
-            st["price"] = px
-            # ── ফুটপ্রিন্ট জমা ──
-            if not st["step"]:
-                st["step"] = fp_step(base, px)
-            if st["first_m"] is None:
-                st["first_m"] = m
-            lp = st["lp"]
-            d = st["ld"]
-            if lp is not None:
-                if px > lp:
-                    d = 1
-                elif px < lp:
-                    d = -1
-            st["lp"], st["ld"] = px, d
-            rec = st["fp"].setdefault(m, {"b": {}, "sent": None})
-            cell = rec["b"].setdefault(int(px // st["step"]), [0.0, 0.0])
-            if d > 0:
-                cell[0] += 1
-            elif d < 0:
-                cell[1] += 1
-            else:
-                cell[0] += 0.5
-                cell[1] += 0.5
-            if st["sent"] is not None:
-                rec["sent"] = st["sent"]
-        try:
-            rs = (c.api.realtime_sentiment or {}).get(symbol) or {}
-            sb = (rs.get("sentiment") or {}).get("buy")
-            if sb is not None:
-                st["sent"] = int(sb)
-        except Exception:  # noqa: BLE001
-            pass
-        if len(st["fp"]) > FP_KEEP_MIN:
-            for k in sorted(st["fp"])[:-FP_KEEP_MIN]:
-                st["fp"].pop(k, None)
-        if ticks:
-            S["lastCandleAt"] = time.time()
+    # ── স্ন্যাপশট (শুধু পড়া — দ্রুত) ─────────────────────────────────────
+    def _snap(self, st):
+        now = time.time()
+        nm = int(now // 60) * 60
         cur = st["cur"]
-        if cur is not None and int(time.time() // 60) * 60 - cur["time"] > 120:
+        if cur is not None and nm - cur["time"] > 120:
             cur = None  # টিক অনেকক্ষণ আসেনি — পুরোনো ক্যান্ডেল দেখানো হবে না
-        prev = st.get("prev")
-        if prev is not None and int(time.time() // 60) * 60 - prev["time"] > 180:
+        prev = st["prev"]
+        if prev is not None and nm - prev["time"] > 180:
             prev = None
-        return {"candle": dict(cur) if cur else None, "prev": dict(prev) if prev else None, "price": st["price"], "ticks": len(ticks)}
+        age = round(now - st["lastTick"], 1) if st["lastTick"] else None
+        return {"candle": dict(cur) if cur else None, "prev": dict(prev) if prev else None, "price": st["price"], "age": age}
 
-    def live(self, symbol):
+    def _fp_build(self, symbol, st, n):
         base = self.cache.get(symbol, (0, []))[1]
-        fut = asyncio.run_coroutine_threadsafe(self._live(symbol, base), self.loop)
-        return fut.result(timeout=10)
-
-    async def _fp(self, symbol, base, n):
-        await self._live(symbol, base)  # স্ট্রিম/অবস্থা নিশ্চিত + টিক টেনে নেওয়া
-        st = self.live_state.get(symbol)
-        if not st:
-            raise ConnectionError("no live state")
-        merged = [dict(x) for x in (base or [])]
-        cur = st["cur"]
-        if cur is not None and int(time.time() // 60) * 60 - cur["time"] <= 120:
-            if merged and merged[-1]["time"] == cur["time"]:
-                merged[-1] = dict(cur)
-            elif not merged or cur["time"] > merged[-1]["time"]:
-                merged.append(dict(cur))
-        merged = merged[-n:]
+        bmap = {c["time"]: c for c in base}
         step = st["step"] or fp_step(base, st["price"])
+        now_m = int(time.time() // 60) * 60
+        cur = st["cur"]
         out = []
-        for c in merged:
-            rec = st["fp"].get(c["time"])
-            partial = bool(rec) and st["first_m"] == c["time"]
-            if rec and rec["b"] and not partial:
-                lv = [[round(k * step, 10), round(v[0], 1), round(v[1], 1)] for k, v in sorted(rec["b"].items())]
+        for m in range(now_m - (n - 1) * 60, now_m + 1, 60):
+            if cur is not None and cur["time"] == m:
+                c = cur
+            elif m in bmap:
+                c = bmap[m]
+            elif m in st["ohlc"]:
+                c = st["ohlc"][m]
+            else:
+                c = None
+            rec = st["fp"].get(m) or {}
+            live = rec.get("b") or {}
+            bf = st["bf"].get(m) or {}
+            if c is None:
+                if not live and not bf:
+                    continue
+                ks = list(live) + list(bf)
+                lo, hi = min(ks) * step, (max(ks) + 1) * step
+                c = {"time": m, "open": lo, "high": hi, "low": lo, "close": hi}
+            cells = {}
+            for srcd in (bf, live):
+                for k, v in srcd.items():
+                    cc = cells.setdefault(k, [0.0, 0.0])
+                    cc[0] += v[0]
+                    cc[1] += v[1]
+            if cells:
+                lv = [[round(k * step, 10), round(v[0], 1), round(v[1], 1)] for k, v in sorted(cells.items())]
                 cst, est = step, False
+                kind = "m" if (live and bf) else ("t" if live else "h")
+                partial = bool(live) and not bf and st["first_m"] == m
             else:
                 cst, lv = est_levels(c, step)
-                est = True
-                if partial:  # আংশিক টিক + বাকিটা আনুমানিক নয়; শুধু চিহ্ন দেওয়া
-                    lv = [[round(k * step, 10), round(v[0], 1), round(v[1], 1)] for k, v in sorted(rec["b"].items())]
-                    cst, est = step, False
-            buy = round(sum(x[1] for x in lv), 1)
-            sell = round(sum(x[2] for x in lv), 1)
-            out.append({"time": c["time"], "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"],
-                        "est": est, "partial": partial, "step": cst, "levels": lv, "buy": buy, "sell": sell,
-                        "sent": rec["sent"] if rec else None})
-        return {"candles": out, "step": step, "sentNow": st["sent"]}
+                est, kind, partial = True, "e", False
+            sn = rec.get("sn", 0)
+            out.append({
+                "time": m, "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"],
+                "est": est, "partial": partial, "kind": kind, "step": cst, "levels": lv,
+                "buy": round(sum(x[1] for x in lv), 1), "sell": round(sum(x[2] for x in lv), 1),
+                "sent": round(rec["sa"] / sn) if sn else None,
+            })
+        sent_ago = round(time.time() - st["sentAt"]) if st["sentAt"] else None
+        return {"candles": out, "step": step, "sentNow": st["sent"], "sentAgo": sent_ago, "bf": st["bf_state"]}
+
+    async def _stream(self, symbol, want_fp=False, n=30):
+        st = await self._touch(symbol)
+        out = self._snap(st)
+        if want_fp:
+            out["fp"] = self._fp_build(symbol, st, n)
+        return out
+
+    def stream(self, symbol, want_fp=False, n=30):
+        fut = asyncio.run_coroutine_threadsafe(self._stream(symbol, want_fp, n), self.loop)
+        return fut.result(timeout=30)
+
+    def live(self, symbol):
+        return self.stream(symbol, False)
 
     def fp(self, symbol, n=12):
-        base = self.cache.get(symbol, (0, []))[1]
-        if not base:
-            base = self.candles(symbol)
-        fut = asyncio.run_coroutine_threadsafe(self._fp(symbol, base, n), self.loop)
-        return fut.result(timeout=15)
-
-    def candles(self, symbol, fresh=False):
-        """HTTP থ্রেড থেকে ডাকা হয়। ১৫ সেকেন্ড ক্যাশ — সবার জন্য এক কল।"""
-        hit = self.cache.get(symbol)
-        if hit and not fresh and time.time() - hit[0] < 15:
-            return hit[1]
-        fut = asyncio.run_coroutine_threadsafe(self._candles(symbol), self.loop)
-        data = normalize(fut.result(timeout=40))
-        if data:
-            self.cache[symbol] = (time.time(), data)
-            S["lastCandleAt"] = time.time()
-        return data
+        return self.stream(symbol, True, n)["fp"]
 
 
 ENGINE = Engine()
@@ -522,7 +758,8 @@ ENGINE = Engine()
 
 def status_payload():
     with _lock:
-        pairs = list(S["pairs"])
+        allp = list(S["pairs"])
+        pairs = [p for p in allp if p.get("otc")]
         return {
             "ok": True,
             "status": S["status"],
@@ -533,6 +770,7 @@ def status_payload():
             "mode": "PRACTICE",
             "pairs": len(pairs),
             "openPairs": sum(1 for p in pairs if p["open"]),
+            "realOpen": sum(1 for p in allp if not p.get("otc") and p["open"]),
             "lastCandleAgo": int(time.time() - S["lastCandleAt"]) if S["lastCandleAt"] else None,
             "uptime": int(time.time() - STARTED),
         }
@@ -614,6 +852,23 @@ class H(BaseHTTPRequestHandler):
                 log.warning("fp %s failed: %s: %s", sym, type(e).__name__, e)
                 return self._send(200, {"ok": False, "error": "otc_error", "message": type(e).__name__})
             out.update({"ok": True, "source": "ticks", "now": time.time()})
+            return self._send(200, out)
+        if u.path == "/stream":
+            sym = (q.get("symbol") or [""])[0]
+            if S["status"] != "connected":
+                return self._send(200, {"ok": False, "error": "otc_down", "status": S["status"]})
+            with _lock:
+                known = {p["symbol"] for p in S["pairs"]}
+            if sym not in known:
+                return self._send(200, {"ok": False, "error": "otc_symbol"})
+            try:
+                want_fp = (q.get("fp") or ["0"])[0] == "1"
+                n = max(6, min(40, int((q.get("n") or ["30"])[0])))
+                out = ENGINE.stream(sym, want_fp, n)
+            except Exception as e:  # noqa: BLE001
+                log.warning("stream %s failed: %s: %s", sym, type(e).__name__, e)
+                return self._send(200, {"ok": False, "error": "otc_error", "message": type(e).__name__})
+            out.update({"ok": True, "now": time.time()})
             return self._send(200, out)
         if u.path == "/live":
             sym = (q.get("symbol") or [""])[0]
