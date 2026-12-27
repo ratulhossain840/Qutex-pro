@@ -44,7 +44,7 @@ export function estimateFootprint(candles, n = 12) {
 }
 
 // ── বিশ্লেষণ: ডেল্টা, CVD, POC, ইম্ব্যালান্স, স্ট্যাকড, অ্যাবজরপশন, ডাইভারজেন্স ──────────────
-export function analyzeFootprint(fp) {
+export function analyzeFootprint(fp, { nowMs = Date.now() } = {}) {
   if (!fp || !fp.candles || fp.candles.length < 2) return null
   const gstep = Math.max(...fp.candles.map((c) => c.step || fp.step || 0)) || fp.step || 0.0001
   let cvd = 0
@@ -93,6 +93,26 @@ export function analyzeFootprint(fp) {
     return { ...c, delta, cvd, poc, imb, stackBuy, stackSell, absorb, total: tot }
   })
 
+  // ── প্রতিটি ক্যান্ডেলে কে এগিয়ে + ক্রেতা/বিক্রেতার "জোর" (আগের ৫টির গড়ের তুলনায় + বা −) ──
+  const nowM = Math.floor(nowMs / 60000) * 60
+  const secIn = Math.max(10, nowMs / 1000 - nowM)
+  const proj = (c) => (c.time === nowM ? 60 / secIn : 1) // চলমান ক্যান্ডেল অসম্পূর্ণ — পুরো মিনিটে অনুমান করে তুলনা
+  cols.forEach((c, i) => {
+    const tot = c.buy + c.sell
+    c.forming = c.time === nowM
+    c.buyPct = tot > 0 ? Math.round((c.buy * 100) / tot) : 50
+    c.winner = tot <= 0 ? 0 : c.buyPct >= 53 ? 1 : c.buyPct <= 47 ? -1 : 0
+    const gap = Math.abs(c.buyPct - 50)
+    c.level = gap < 3 ? 0 : gap < 8 ? 1 : gap < 15 ? 2 : 3 // সমান / হালকা / মাঝারি / জোরালো
+    const pv = cols.slice(Math.max(0, i - 5), i).filter((p) => !p.est)
+    const ab = pv.length ? pv.reduce((a, p) => a + p.buy, 0) / pv.length : 0
+    const as = pv.length ? pv.reduce((a, p) => a + p.sell, 0) / pv.length : 0
+    const f = proj(c)
+    const pw = (v, avg) => (avg > 0 ? clamp(Math.round(((v * f) / avg - 1) * 100), -999, 999) : null)
+    c.buyPow = pw(c.buy, ab)
+    c.sellPow = pw(c.sell, as)
+  })
+
   // ডাইভারজেন্স: শেষ ৪টি বন্ধ ক্যান্ডেলে দাম বনাম CVD উল্টো দিকে
   const closed = cols.slice(0, -1).slice(-4)
   let divergence = null
@@ -106,11 +126,24 @@ export function analyzeFootprint(fp) {
       else if (dp < 0 && dc > 0) divergence = 'bull'
     }
   }
+  const agg = (arr) => {
+    const b = arr.reduce((a, c) => a + c.buy, 0)
+    const sl = arr.reduce((a, c) => a + c.sell, 0)
+    const tot = b + sl
+    const pct = tot > 0 ? Math.round((b * 100) / tot) : 50
+    const gap = Math.abs(pct - 50)
+    return { buyPct: pct, winner: tot <= 0 ? 0 : pct >= 53 ? 1 : pct <= 47 ? -1 : 0, level: gap < 3 ? 0 : gap < 8 ? 1 : gap < 15 ? 2 : 3 }
+  }
+  const closedCols = cols.filter((c) => !c.forming)
+  const summary = {
+    now: cols[cols.length - 1].forming ? agg([cols[cols.length - 1]]) : null,
+    last3: closedCols.length ? agg(closedCols.slice(-3)) : null,
+  }
   const estShare = cols.filter((c) => c.est).length / cols.length
   const last = cols[cols.length - 1]
   const prev = cols[cols.length - 2]
   return {
-    cols, step: gstep, divergence, estShare,
+    cols, step: gstep, divergence, estShare, summary,
     reliable: estShare < 0.5,
     last: { delta: last.delta, cvd: last.cvd, prevDelta: prev.delta },
   }
@@ -129,7 +162,7 @@ export function compositeProfile(candles, rows = 48) {
   for (const c of cs) {
     const l = num(c.low), hh = num(c.high), o = num(c.open), cl = num(c.close)
     const rng = hh - l
-    const vol = num(c.volume) > 0 ? num(c.volume) : (rng + 0.5 * Math.abs(cl - o)) || h
+    const vol = num(c.volume) > 0 ? num(c.volume) : num(c.ticks) > 0 ? num(c.ticks) : (rng + 0.5 * Math.abs(cl - o)) || h
     if (rng <= 0) { R[clamp(Math.floor((cl - lo) / h), 0, rows - 1)] += vol; continue }
     const k0 = clamp(Math.floor((l - lo) / h), 0, rows - 1)
     const k1 = clamp(Math.floor((hh - lo) / h - 1e-9), 0, rows - 1)
@@ -161,7 +194,7 @@ export function compositeProfile(candles, rows = 48) {
   }
   hvn.sort((x, y) => y.v - x.v)
   lvn.sort((x, y) => x.v - y.v)
-  const real = cs.filter((c) => num(c.volume) > 0).length >= cs.length * 0.8
+  const real = cs.filter((c) => num(c.volume) > 0 || num(c.ticks) > 0).length >= cs.length * 0.8
   return {
     poc: mid(pi), vah: lo + (b + 1) * h, val: lo + a * h,
     hvn: hvn.slice(0, 2).map((x) => x.price), lvn: lvn.slice(0, 2).map((x) => x.price),
