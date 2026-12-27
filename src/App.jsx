@@ -23,7 +23,7 @@ import {
   tgReady, tgUserLang, inTelegram, haptic, openLink, store, KEYS,
   loadGeminiKeys, saveGeminiKeys, loadTwelveKey, saveTwelveKey,
   loadOtcKey, saveOtcKey, loadOtcList, saveOtcList, clearOtcList, testOtcKey, fetchOtcMarkets, isOtcSymbol,
-  loadOtcWorker, saveOtcWorker, fetchOtcStatus, fetchOtcLive, fetchOtcFootprint, fetchCryptoFootprint,
+  loadOtcWorker, saveOtcWorker, fetchOtcStatus, fetchOtcStream, fetchCryptoFootprint, setQxReal, qxRealOf,
   getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
 } from './api'
 import { t, tErr, fmt, LANGS } from './i18n'
@@ -95,6 +95,22 @@ const Btn = ({ children, style, ...p }) => (
   <button {...p} style={{ border: 'none', cursor: p.disabled ? 'not-allowed' : 'pointer', ...style }}>{children}</button>
 )
 
+// ফুটপ্রিন্টের সারসংক্ষেপ-সারি: কে এগিয়ে + ক্রেতা/বিক্রেতার অনুপাত বার
+function FpSum({ label, s, L }) {
+  if (!s) return null
+  const col = s.winner > 0 ? C.green : s.winner < 0 ? C.red : C.muted
+  const word = s.winner > 0 ? L('fp.ahead.buy') : s.winner < 0 ? L('fp.ahead.sell') : L('fp.ahead.even')
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 5, fontSize: 11 }}>
+      <span style={{ flex: '0 0 92px', color: C.muted }}>{label}</span>
+      <div style={{ flex: 1, height: 8, borderRadius: 4, background: C.red, overflow: 'hidden' }}><div style={{ width: `${s.buyPct}%`, height: '100%', background: C.green }} /></div>
+      <span style={{ flex: '0 0 auto', color: col, fontWeight: 800, minWidth: 118, textAlign: 'right' }}>
+        {s.buyPct}% | {100 - s.buyPct}% · {word}{s.level > 0 && s.winner !== 0 ? ` (${L(`fp.lvl.${s.level}`)})` : ''}
+      </span>
+    </div>
+  )
+}
+
 export default function App() {
   // অ্যাপ আবার খুললে/রিফ্রেশ হলে শেষ সিগনাল ও ghost ফিরিয়ে আনা (৩০ মিনিটের মধ্যে, একই পেয়ার)
   const restoredRef = useRef(null)
@@ -118,9 +134,11 @@ export default function App() {
   const [otcSt, setOtcSt] = useState(null)
   const otcReady = otcWorker || !!otcKey
   const [otcMarkets, setOtcMarkets] = useState(() => (loadOtcKey() || loadOtcWorker() ? loadOtcList().list : []))
+  // Quotex-এ খোলা রিয়েল পেয়ার (EUR/USD → EURUSD): থাকলে ক্যান্ডেল/লাইভ/ফুটপ্রিন্ট Quotex থেকে, না থাকলে Twelve Data
+  const [qxReal, setQxRealState] = useState(() => { const m = loadOtcWorker() ? loadOtcList().real || {} : {}; setQxReal(m); return m })
   const marketsAll = useMemo(() => [...allMarkets, ...otcMarkets], [otcMarkets])
   // যে মার্কেটের জন্য যে key লাগে: OTC → otcharts key, বাকি → Twelve Data key
-  const keyFor = (sym) => (isOtcSymbol(sym) ? (otcReady ? 'otc' : '') : tdKey)
+  const keyFor = (sym) => (isOtcSymbol(sym) ? (otcReady ? 'otc' : '') : tdKey || (qxRealOf(sym) ? 'otc' : ''))
   const [gKeys, setGKeys] = useState(loadGeminiKeys)
   const [draftG, setDraftG] = useState(() => { const k = loadGeminiKeys(); return [k[0] || '', k[1] || '', k[2] || '', k[3] || ''] })
   const [draftTd, setDraftTd] = useState('')
@@ -133,7 +151,15 @@ export default function App() {
     const cachedOtc = loadOtcKey() || loadOtcWorker() ? loadOtcList().list : []
     return [...allMarkets, ...cachedOtc].find((m) => m.td === saved) || allMarkets[0]
   })
-  const activeKey = market.otc ? (otcReady ? 'otc' : '') : tdKey
+  const qxSym = otcWorker ? (market.otc ? market.td.replace(/^otc:/, '') : qxReal[market.td] || null) : null
+  const activeKey = market.otc ? (otcReady ? 'otc' : '') : tdKey || (qxSym ? 'otc' : '')
+  const [candSrc, setCandSrc] = useState(null) // 'qx' | 'td' — চার্টের ক্যান্ডেল কোথা থেকে এসেছে
+  const liveOn = !!qxSym && (market.otc || candSrc === 'qx')
+  const fpCrypto = market.cat === 'Crypto' // ক্রিপ্টোতে আসল ট্রেড (Binance/Kraken) ভালো
+  const fpOpenRef = useRef(false)
+  const lastOkRef = useRef(0)
+  const failRef = useRef(0)
+  const [tickAge, setTickAge] = useState(null)
   const [candles, setCandles] = useState([])
   const [live, setLive] = useState(null)
   const [fpOpen, setFpOpen] = useState(() => { try { return localStorage.getItem('qx_fp_open') === '1' } catch { return false } })
@@ -245,7 +271,7 @@ export default function App() {
     const refresh = async () => {
       if (document.hidden || document.activeElement?.tagName === 'SELECT') return // ড্রপডাউন খোলা থাকলে বন্ধ করে দেবে না
       const r = await fetchOtcMarkets(otcKey)
-      if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list) }
+      if (r.ok) { saveOtcList(r.list, r.real); setOtcMarkets(r.list); setQxReal(r.real); setQxRealState(r.real || {}) }
     }
     const c = loadOtcList()
     const ttl = otcWorker ? 45 * 1000 : 6 * 3600 * 1000
@@ -276,39 +302,55 @@ export default function App() {
 
   // ── ফুটপ্রিন্ট: বাছাই করা মার্কেটের একদম তাজা ডেটা (প্যানেল খোলা থাকলেই; কিছু জমানো হয় না) ──
   useEffect(() => {
+    fpOpenRef.current = fpOpen
     try { localStorage.setItem('qx_fp_open', fpOpen ? '1' : '0') } catch { /* ignore */ }
   }, [fpOpen])
+  // ক্রিপ্টো: আসল ট্রেড (Binance/Kraken) থেকে ফুটপ্রিন্ট — প্যানেল খোলা থাকলে প্রতি ~১.৫ সেকেন্ডে
   useEffect(() => {
     setFpData(null)
     setFpErr(false)
-    if (!fpOpen || boot !== 'ok') return undefined
-    const isOtc = market.otc && otcWorker
-    const isCrypto = market.cat === 'Crypto'
-    if (!isOtc && !isCrypto) return undefined // ফরেক্স: নিচে candles থেকে আনুমানিক
+    if (!fpOpen || boot !== 'ok' || !fpCrypto) return undefined
     let stop = false
     let busy = false
+    let fails = 0
     const tick = async () => {
       if (busy || document.hidden) return
       busy = true
       try {
-        const r = isOtc ? await fetchOtcFootprint(market.td.replace(/^otc:/, '')) : await fetchCryptoFootprint(market.name)
+        const r = await fetchCryptoFootprint(market.name)
         if (stop) return
-        if (r.ok && r.candles?.length) { setFpData({ source: r.source, step: r.step, candles: r.candles, sentNow: r.sentNow ?? null }); setFpErr(false) } else setFpErr(true)
+        if (r.ok && r.candles?.length) { fails = 0; setFpData({ source: r.source, step: r.step, candles: r.candles, sentNow: null }); setFpErr(false) }
+        else if (++fails >= 4) { setFpData(null); setFpErr(true) } // আটকে থাকা পুরোনো সংখ্যা দেখানো নয়
       } finally { busy = false }
     }
     tick()
-    const h = setInterval(tick, isOtc ? 2000 : 2500)
+    const h = setInterval(tick, 1500)
     return () => { stop = true; clearInterval(h) }
-  }, [fpOpen, market.td, market.otc, market.cat, otcWorker, boot]) // eslint-disable-line
+  }, [fpOpen, market.td, market.name, fpCrypto, boot]) // eslint-disable-line
 
+  // চার্টের ক্যান্ডেলের সাথে ফুটপ্রিন্টের ক্যান্ডেল হুবহু মেলানো: বডি/উইক চার্ট থেকে, স্তরগুলো সার্ভারের টিক থেকে
   const fpSource = useMemo(() => {
     if (!fpOpen) return null
-    if (fpData) return fpData
-    if (market.otc && otcWorker) return null
-    if (market.cat === 'Crypto' && !fpErr) return null
-    return estimateFootprint(candles) // ফরেক্স বা সংযোগ না পেলে আনুমানিক
-  }, [fpOpen, fpData, fpErr, candles, market.otc, market.cat, otcWorker])
-  const fpAn = useMemo(() => (fpSource ? analyzeFootprint(fpSource) : null), [fpSource])
+    if (fpData) {
+      if (!fpData.align) return fpData
+      const mp = new Map()
+      for (const c of candles) mp.set(candleTime(c), c)
+      if (live) mp.set(live.time, live)
+      return {
+        ...fpData,
+        candles: fpData.candles.map((c) => {
+          const k = mp.get(c.time)
+          if (!k) return c
+          const o = +k.open; const h = +k.high; const l = +k.low; const cl = +k.close
+          return Number.isFinite(o + h + l + cl) ? { ...c, open: o, high: h, low: l, close: cl } : c
+        }),
+      }
+    }
+    if (liveOn && !fpCrypto) return null // লোড হচ্ছে
+    if (fpCrypto && !fpErr) return null
+    return estimateFootprint(candles) // ফরেক্স (Quotex ছাড়া) বা সংযোগ না পেলে ক্যান্ডেল থেকে অনুমান
+  }, [fpOpen, fpData, fpErr, candles, live, liveOn, fpCrypto])
+  const fpAn = useMemo(() => (fpSource ? analyzeFootprint(fpSource, { nowMs: now }) : null), [fpSource, Math.floor(now / 1000)]) // eslint-disable-line
   const sessProf = useMemo(() => (fpOpen ? compositeProfile(candles) : null), [fpOpen, candles])
   const lvlLines = useMemo(() => {
     if (!sessProf) return null
@@ -318,21 +360,38 @@ export default function App() {
     ]
   }, [sessProf])
 
-  // ── OTC লাইভ ক্যান্ডেল: প্রতি ~১.৫ সেকেন্ডে চলমান ক্যান্ডেল; নতুন মিনিট শুরু হলে বন্ধ ক্যান্ডেল রিফ্রেশ ──
+  // ── লাইভ (OTC ও Quotex রিয়েল মার্কেট): প্রতি ~০.৮ সেকেন্ডে চলমান ক্যান্ডেল + ফুটপ্রিন্ট এক কলে ──
   const liveMinRef = useRef(0)
   useEffect(() => {
     setLive(null)
+    setTickAge(null)
     liveMinRef.current = 0
-    if (!(market.otc && otcWorker) || boot !== 'ok') return undefined
+    failRef.current = 0
+    lastOkRef.current = 0
+    if (!liveOn || boot !== 'ok') return undefined
     let stop = false
     let busy = false
     const sym = market.td
+    const q = qxSym
     const tick = async () => {
       if (busy || document.hidden) return
       busy = true
       try {
-        const r = await fetchOtcLive(sym.replace(/^otc:/, ''))
-        if (stop || !r.ok || !r.candle) return
+        const r = await fetchOtcStream(q, { fp: fpOpenRef.current && !fpCrypto, n: 30 })
+        if (stop) return
+        if (!r.ok) {
+          failRef.current += 1
+          if (failRef.current >= 8) setFpData((d) => (d && d.align ? null : d)) // ৮ সেকেন্ড ডেটা নেই → পুরোনো সংখ্যা সরিয়ে "লোড হচ্ছে" দেখানো
+          return
+        }
+        failRef.current = 0
+        lastOkRef.current = Date.now()
+        setTickAge(r.age ?? null)
+        if (r.fp && r.fp.candles?.length) {
+          setFpData({ source: market.otc ? 'ticks' : 'qxreal', align: true, step: r.fp.step, candles: r.fp.candles, sentNow: r.fp.sentNow ?? null, sentAgo: r.fp.sentAgo ?? null })
+          setFpErr(false)
+        }
+        if (!r.candle) return
         setLive(r.candle)
         if (liveMinRef.current && r.candle.time > liveMinRef.current) {
           const m = r.candle.time
@@ -341,7 +400,7 @@ export default function App() {
           const reconcile = async () => {
             if (stop) return
             const c = await fetchCandles(sym, 'otc', { size: 150, fresh: true })
-            if (stop || !c.ok) return
+            if (stop || !c.ok || (!market.otc && c.src !== 'qx')) return
             const srv = closedCandles(c.candles)
             if (!srv.length) return
             const lt = candleTime(srv[srv.length - 1])
@@ -354,17 +413,21 @@ export default function App() {
       } finally { busy = false }
     }
     tick()
-    const h = setInterval(tick, 1000)
-    return () => { stop = true; clearInterval(h) }
-  }, [market.td, market.otc, otcWorker, boot]) // eslint-disable-line
+    const h = setInterval(tick, 800)
+    const vis = () => { if (!document.hidden) tick() }
+    document.addEventListener('visibilitychange', vis)
+    return () => { stop = true; clearInterval(h); document.removeEventListener('visibilitychange', vis) }
+  }, [market.td, market.otc, qxSym, liveOn, fpCrypto, boot]) // eslint-disable-line
 
   // ── মার্কেট বদলালে চার্ট লোড (১টি ক্রেডিট) ──
   useEffect(() => {
     store.set('qx_market', market.td)
     if (!activeKey || boot !== 'ok') return undefined
+    setCandSrc(null)
     const h = setTimeout(async () => {
       const r = await fetchCandles(market.td, activeKey, { size: 150 })
       if (!r.ok) return
+      setCandSrc(r.src || (market.otc ? 'qx' : 'td'))
       const closed = closedCandles(r.candles)
       setCandles(closed)
       // শুধু পেয়ার বদলালে আগের সিগনাল/ghost মুছবে — অ্যাপ আবার খুললে বা রিফ্রেশে নয়
@@ -436,8 +499,8 @@ export default function App() {
         const r = await fetchCandles(market.td, activeKey, { size: 150 })
         if (!r.ok) return { err: r.error, msg: r.message }
         // OTC (সার্ভার-মোড): ইতিহাসে চলমান ক্যান্ডেল পুরোনো/অনুপস্থিত থাকতে পারে — লাইভ টিক দিয়ে তাজা করা
-        if (market.otc && otcWorker) {
-          const lv = await fetchOtcLive(market.td.replace(/^otc:/, ''))
+        if (qxSym && (market.otc || r.src === 'qx')) {
+          const lv = await fetchOtcStream(qxSym)
           r.candles = mergeLive(r.candles, lv)
         }
         const nowS = Date.now() / 1000
@@ -523,7 +586,7 @@ export default function App() {
       busyRef.current = false
       setScanning(false)
     }
-  }, [activeKey, locked, isPremium, me, market, lang, minGrade, otcWorker]) // eslint-disable-line
+  }, [activeKey, locked, isPremium, me, market, lang, minGrade, otcWorker, qxSym]) // eslint-disable-line
 
   // ── ৫৫ সেকেন্ডে অটো-জেনারেট (বাটন আগে চাপলে "অস্ত্রসজ্জিত" থাকে) ──
   useEffect(() => {
@@ -765,9 +828,19 @@ export default function App() {
         <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${C.border}` }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 6 }}>
             <span style={{ fontSize: 10, color: C.muted, fontWeight: 700 }}>{L('ghost.title')}</span>
+            {liveOn && (() => {
+              const okAge = lastOkRef.current ? (now - lastOkRef.current) / 1000 : null
+              const bad = okAge == null ? false : okAge > 6
+              const quiet = !bad && tickAge != null && tickAge > 20
+              return (
+                <span style={{ fontSize: 10, fontWeight: 700, color: bad ? C.red : quiet ? C.gold : C.green }}>
+                  {bad ? L('live.stuck', { s: Math.round(okAge) }) : quiet ? L('live.noTicks', { s: Math.round(tickAge) }) : L('live.ok')}
+                </span>
+              )
+            })()}
             {ghostBusy && <span style={{ fontSize: 10, color: C.gold }}>{L('ghost.thinking')}</span>}
           </div>
-          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} live={market.otc ? live : null} anchorT={ghost?.anchorT || 0} levels={lvlLines} lang={lang} height={230} />
+          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} live={liveOn ? live : null} anchorT={ghost?.anchorT || 0} levels={lvlLines} lang={lang} height={230} />
           {ghost && (
             <div style={{ marginTop: 8, fontSize: 11, color: '#aab', lineHeight: 1.5, textAlign: 'center' }}>
               {ghost.reason}
@@ -801,10 +874,17 @@ export default function App() {
               {!fpAn && <div style={{ color: C.muted, fontSize: 11, padding: 14, textAlign: 'center' }}>{fpErr ? L('fp.none') : L('fp.loading')}</div>}
               {fpAn && fpSource && (
                 <>
-                  <div style={{ fontSize: 10.5, color: fpSource.source === 'binance' ? C.green : fpSource.source === 'ticks' ? C.gold : C.muted, fontWeight: 700, marginBottom: 6 }}>
+                  <div style={{ fontSize: 10.5, color: fpSource.source === 'binance' || fpSource.source === 'kraken' || fpSource.source === 'qxreal' ? C.green : fpSource.source === 'ticks' ? C.gold : C.muted, fontWeight: 700, marginBottom: 6 }}>
                     {L(`fp.src.${fpSource.source}`)}
                   </div>
-                  <FootprintChart analysis={fpAn} shown={6} />
+                  {liveOn && lastOkRef.current > 0 && now - lastOkRef.current > 6000 && (
+                    <div style={{ fontSize: 10.5, color: C.red, fontWeight: 700, marginBottom: 6 }}>{L('live.stuck', { s: Math.round((now - lastOkRef.current) / 1000) })}</div>
+                  )}
+                  <div style={{ marginBottom: 8 }}>
+                    <FpSum label={L('fp.now')} s={fpAn.summary.now} L={L} />
+                    <FpSum label={L('fp.last3')} s={fpAn.summary.last3} L={L} />
+                  </div>
+                  <FootprintChart analysis={fpAn} lang={lang} />
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8, fontSize: 10.5 }}>
                     <span style={{ padding: '4px 8px', borderRadius: 6, background: C.panel, color: fpAn.last.delta >= 0 ? C.green : C.red }}>
                       {L('fp.delta')}: {fpAn.last.delta >= 0 ? '+' : ''}{Math.round(fpAn.last.delta)}
@@ -817,15 +897,15 @@ export default function App() {
                   {fpAn.cols.slice(-2).some((c) => c.absorb) && <div style={{ marginTop: 4, fontSize: 11, color: C.gold }}>{L('fp.absorb')}</div>}
                   {fpAn.cols.slice(-2).some((c) => c.stackBuy) && <div style={{ marginTop: 4, fontSize: 11, color: C.green }}>{L('fp.stack.buy')}</div>}
                   {fpAn.cols.slice(-2).some((c) => c.stackSell) && <div style={{ marginTop: 4, fontSize: 11, color: C.red }}>{L('fp.stack.sell')}</div>}
-                  {fpSource.source === 'ticks' && fpAn.estShare >= 0.5 && <div style={{ marginTop: 6, fontSize: 10, color: C.muted }}>{L('fp.warm')}</div>}
-                  {fpSource.source === 'ticks' && (() => {
+                  {(fpSource.source === 'ticks' || fpSource.source === 'qxreal') && (() => {
+                    const stale = fpSource.sentAgo != null && fpSource.sentAgo > 45
                     const ss = fpAn.cols.map((c) => c.sent).filter((x) => x != null)
                     if (fpSource.sentNow == null && !ss.length) return null
-                    const now = fpSource.sentNow ?? ss[ss.length - 1]
+                    const nowS = fpSource.sentNow ?? ss[ss.length - 1]
                     return (
-                      <div style={{ marginTop: 8 }}>
-                        <div style={{ fontSize: 10.5, color: C.muted, marginBottom: 3 }}>{L('fp.sent')}: <b style={{ color: now >= 50 ? C.green : C.red }}>{now}%</b>{ss.length > 1 ? ` · ${ss.slice(-8).join(' → ')}` : ''}</div>
-                        <div style={{ height: 6, borderRadius: 3, background: C.red, overflow: 'hidden' }}><div style={{ width: `${now}%`, height: '100%', background: C.green }} /></div>
+                      <div style={{ marginTop: 8, opacity: stale ? 0.55 : 1 }}>
+                        <div style={{ fontSize: 10.5, color: C.muted, marginBottom: 3 }}>{L('fp.sent')}: <b style={{ color: nowS >= 50 ? C.green : C.red }}>{nowS}%</b>{ss.length > 1 ? ` · ${ss.slice(-6).join(' → ')}` : ''}{stale ? ` · ${L('fp.sent.stale')}` : ''}</div>
+                        <div style={{ height: 6, borderRadius: 3, background: C.red, overflow: 'hidden' }}><div style={{ width: `${nowS}%`, height: '100%', background: C.green }} /></div>
                       </div>
                     )
                   })()}
