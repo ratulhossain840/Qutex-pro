@@ -15,13 +15,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import PaymentPage from './PaymentPage'
 import RulesPage, { START_BALANCE, PAYOUT, STOP_PCT, APP_MAX_STEPS, baseTrade, recoveryTrade } from './RulesPage'
 import GhostCandleChart from './GhostCandleChart'
+import FootprintChart from './FootprintChart'
+import { estimateFootprint, analyzeFootprint, compositeProfile } from './footprint'
 import { allMarkets, runSignalEngine, closedCandles, backtestEngine, candleTime, MIN_CANDLES } from './signalEngine'
 import { predictNextCandles, testGeminiKey, warmUp, cleanKeys } from './geminiEngine'
 import {
   tgReady, tgUserLang, inTelegram, haptic, openLink, store, KEYS,
   loadGeminiKeys, saveGeminiKeys, loadTwelveKey, saveTwelveKey,
   loadOtcKey, saveOtcKey, loadOtcList, saveOtcList, clearOtcList, testOtcKey, fetchOtcMarkets, isOtcSymbol,
-  loadOtcWorker, saveOtcWorker, fetchOtcStatus, fetchOtcLive,
+  loadOtcWorker, saveOtcWorker, fetchOtcStatus, fetchOtcLive, fetchOtcFootprint, fetchCryptoFootprint,
   getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
 } from './api'
 import { t, tErr, fmt, LANGS } from './i18n'
@@ -134,6 +136,9 @@ export default function App() {
   const activeKey = market.otc ? (otcReady ? 'otc' : '') : tdKey
   const [candles, setCandles] = useState([])
   const [live, setLive] = useState(null)
+  const [fpOpen, setFpOpen] = useState(() => { try { return localStorage.getItem('qx_fp_open') === '1' } catch { return false } })
+  const [fpData, setFpData] = useState(null)
+  const [fpErr, setFpErr] = useState(false)
   const [showPick, setShowPick] = useState(false)
   const [pickTab, setPickTab] = useState('real')
   const [pickQ, setPickQ] = useState('')
@@ -268,6 +273,50 @@ export default function App() {
     const h = setInterval(loadOtcSt, 60000)
     return () => clearInterval(h)
   }, [otcWorker, boot, market.otc, showSettings]) // eslint-disable-line
+
+  // ── ফুটপ্রিন্ট: বাছাই করা মার্কেটের একদম তাজা ডেটা (প্যানেল খোলা থাকলেই; কিছু জমানো হয় না) ──
+  useEffect(() => {
+    try { localStorage.setItem('qx_fp_open', fpOpen ? '1' : '0') } catch { /* ignore */ }
+  }, [fpOpen])
+  useEffect(() => {
+    setFpData(null)
+    setFpErr(false)
+    if (!fpOpen || boot !== 'ok') return undefined
+    const isOtc = market.otc && otcWorker
+    const isCrypto = market.cat === 'Crypto'
+    if (!isOtc && !isCrypto) return undefined // ফরেক্স: নিচে candles থেকে আনুমানিক
+    let stop = false
+    let busy = false
+    const tick = async () => {
+      if (busy || document.hidden) return
+      busy = true
+      try {
+        const r = isOtc ? await fetchOtcFootprint(market.td.replace(/^otc:/, '')) : await fetchCryptoFootprint(market.name)
+        if (stop) return
+        if (r.ok && r.candles?.length) { setFpData({ source: r.source, step: r.step, candles: r.candles, sentNow: r.sentNow ?? null }); setFpErr(false) } else setFpErr(true)
+      } finally { busy = false }
+    }
+    tick()
+    const h = setInterval(tick, isOtc ? 2000 : 2500)
+    return () => { stop = true; clearInterval(h) }
+  }, [fpOpen, market.td, market.otc, market.cat, otcWorker, boot]) // eslint-disable-line
+
+  const fpSource = useMemo(() => {
+    if (!fpOpen) return null
+    if (fpData) return fpData
+    if (market.otc && otcWorker) return null
+    if (market.cat === 'Crypto' && !fpErr) return null
+    return estimateFootprint(candles) // ফরেক্স বা সংযোগ না পেলে আনুমানিক
+  }, [fpOpen, fpData, fpErr, candles, market.otc, market.cat, otcWorker])
+  const fpAn = useMemo(() => (fpSource ? analyzeFootprint(fpSource) : null), [fpSource])
+  const sessProf = useMemo(() => (fpOpen ? compositeProfile(candles) : null), [fpOpen, candles])
+  const lvlLines = useMemo(() => {
+    if (!sessProf) return null
+    return [
+      ...sessProf.hvn.map((p) => ({ price: p, color: 'rgba(14,203,129,0.7)', title: 'HVN' })),
+      ...sessProf.lvn.map((p) => ({ price: p, color: 'rgba(246,70,93,0.7)', title: 'LVN' })),
+    ]
+  }, [sessProf])
 
   // ── OTC লাইভ ক্যান্ডেল: প্রতি ~১.৫ সেকেন্ডে চলমান ক্যান্ডেল; নতুন মিনিট শুরু হলে বন্ধ ক্যান্ডেল রিফ্রেশ ──
   const liveMinRef = useRef(0)
@@ -718,7 +767,7 @@ export default function App() {
             <span style={{ fontSize: 10, color: C.muted, fontWeight: 700 }}>{L('ghost.title')}</span>
             {ghostBusy && <span style={{ fontSize: 10, color: C.gold }}>{L('ghost.thinking')}</span>}
           </div>
-          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} live={market.otc ? live : null} anchorT={ghost?.anchorT || 0} lang={lang} height={230} />
+          <GhostCandleChart candles={candles} predicted={predicted} frvp={frvp} live={market.otc ? live : null} anchorT={ghost?.anchorT || 0} levels={lvlLines} lang={lang} height={230} />
           {ghost && (
             <div style={{ marginTop: 8, fontSize: 11, color: '#aab', lineHeight: 1.5, textAlign: 'center' }}>
               {ghost.reason}
@@ -735,6 +784,62 @@ export default function App() {
                   {ghost.errors.slice(0, 3).map((e) => `${String(e.model || '').replace('gemini-', '')} #${e.key}: ${e.status}${e.status === 'BAD_FORMAT' && e.message ? ` (${String(e.message).slice(0, 70)})` : ''}`).join(' · ')}
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      </div>
+
+
+      {/* ── ফুটপ্রিন্ট প্যানেল ── */}
+      <div style={{ padding: '10px 12px 0' }}>
+        <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${C.border}` }}>
+          <Btn onClick={() => setFpOpen((v) => !v)} style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'transparent', color: C.text, fontWeight: 800, fontSize: 12.5, padding: '2px 0' }}>
+            <span>{L('fp.title')}</span><span style={{ color: C.muted }}>{fpOpen ? '▲' : '▼'}</span>
+          </Btn>
+          {fpOpen && (
+            <div style={{ marginTop: 8 }}>
+              {!fpAn && <div style={{ color: C.muted, fontSize: 11, padding: 14, textAlign: 'center' }}>{fpErr ? L('fp.none') : L('fp.loading')}</div>}
+              {fpAn && fpSource && (
+                <>
+                  <div style={{ fontSize: 10.5, color: fpSource.source === 'binance' ? C.green : fpSource.source === 'ticks' ? C.gold : C.muted, fontWeight: 700, marginBottom: 6 }}>
+                    {L(`fp.src.${fpSource.source}`)}
+                  </div>
+                  <FootprintChart analysis={fpAn} shown={6} />
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8, fontSize: 10.5 }}>
+                    <span style={{ padding: '4px 8px', borderRadius: 6, background: C.panel, color: fpAn.last.delta >= 0 ? C.green : C.red }}>
+                      {L('fp.delta')}: {fpAn.last.delta >= 0 ? '+' : ''}{Math.round(fpAn.last.delta)}
+                    </span>
+                    <span style={{ padding: '4px 8px', borderRadius: 6, background: C.panel, color: fpAn.last.cvd >= 0 ? C.green : C.red }}>
+                      {L('fp.cvd')}: {fpAn.last.cvd >= 0 ? '+' : ''}{Math.round(fpAn.last.cvd)}
+                    </span>
+                  </div>
+                  {fpAn.divergence && <div style={{ marginTop: 6, fontSize: 11, color: C.gold, fontWeight: 700 }}>{L(`fp.div.${fpAn.divergence}`)}</div>}
+                  {fpAn.cols.slice(-2).some((c) => c.absorb) && <div style={{ marginTop: 4, fontSize: 11, color: C.gold }}>{L('fp.absorb')}</div>}
+                  {fpAn.cols.slice(-2).some((c) => c.stackBuy) && <div style={{ marginTop: 4, fontSize: 11, color: C.green }}>{L('fp.stack.buy')}</div>}
+                  {fpAn.cols.slice(-2).some((c) => c.stackSell) && <div style={{ marginTop: 4, fontSize: 11, color: C.red }}>{L('fp.stack.sell')}</div>}
+                  {fpSource.source === 'ticks' && fpAn.estShare >= 0.5 && <div style={{ marginTop: 6, fontSize: 10, color: C.muted }}>{L('fp.warm')}</div>}
+                  {fpSource.source === 'ticks' && (() => {
+                    const ss = fpAn.cols.map((c) => c.sent).filter((x) => x != null)
+                    if (fpSource.sentNow == null && !ss.length) return null
+                    const now = fpSource.sentNow ?? ss[ss.length - 1]
+                    return (
+                      <div style={{ marginTop: 8 }}>
+                        <div style={{ fontSize: 10.5, color: C.muted, marginBottom: 3 }}>{L('fp.sent')}: <b style={{ color: now >= 50 ? C.green : C.red }}>{now}%</b>{ss.length > 1 ? ` · ${ss.slice(-8).join(' → ')}` : ''}</div>
+                        <div style={{ height: 6, borderRadius: 3, background: C.red, overflow: 'hidden' }}><div style={{ width: `${now}%`, height: '100%', background: C.green }} /></div>
+                      </div>
+                    )
+                  })()}
+                </>
+              )}
+              {sessProf && (
+                <div style={{ marginTop: 8, fontSize: 10.5, color: C.muted, lineHeight: 1.7 }}>
+                  <b style={{ color: C.text }}>{L('fp.session')}</b> {sessProf.source === 'proxy' ? L('fp.sess.proxy') : ''}<br />
+                  POC {+sessProf.poc.toPrecision(7)} · VAH {+sessProf.vah.toPrecision(7)} · VAL {+sessProf.val.toPrecision(7)}
+                  {sessProf.hvn.length > 0 && <><br /><span style={{ color: C.green }}>HVN</span> {sessProf.hvn.map((x) => +x.toPrecision(7)).join(' · ')}</>}
+                  {sessProf.lvn.length > 0 && <><br /><span style={{ color: C.red }}>LVN</span> {sessProf.lvn.map((x) => +x.toPrecision(7)).join(' · ')}</>}
+                </div>
+              )}
+              <div style={{ marginTop: 8, fontSize: 9.5, color: '#667', lineHeight: 1.5 }}>{L('fp.legend')}</div>
             </div>
           )}
         </div>
