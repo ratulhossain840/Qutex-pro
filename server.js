@@ -399,7 +399,9 @@ async function workerCall(path, method = 'GET', body = null, ms = 30000) {
 
 const OTC_BASE = (env.OTC_BASE_URL || 'https://otcharts.com').replace(/\/+$/, '')
 const OTC_VENUE = 'quotex'
-const otcLimiter = makeLimiter({ windowMs: 60000, max: 90, keyFn: (req) => 'otc:' + req.uid })
+const otcLimiter = makeLimiter({ windowMs: 60000, max: 240, keyFn: (req) => 'otc:' + req.uid })
+// লাইভ স্ট্রিম: প্রতি সেকেন্ডে ১ কল (+ফাঁকা) → আলাদা, বড় সীমা (ইউজার-ভিত্তিক; IP-ভিত্তিক নয় — মোবাইল নেটে অনেকে একই IP শেয়ার করে)
+const streamLimiter = makeLimiter({ windowMs: 60000, max: 400, keyFn: (req) => 'st:' + req.uid })
 const otcCache = new Map() // keyHash|path → { t, data }
 setInterval(() => {
   const n = Date.now()
@@ -478,7 +480,7 @@ app.post('/api/otc/symbols', ipLimiter, auth, otcLimiter, ah(async (req, res) =>
     if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
     return res.json({
       ok: true,
-      symbols: (w.symbols || []).map((i) => ({ symbol: i.symbol, name: i.name, payout: num2(i.payout) > 0 ? num2(i.payout) : null, open: !!i.open, isOtc: true })),
+      symbols: (w.symbols || []).map((i) => ({ symbol: i.symbol, name: i.name, payout: num2(i.payout) > 0 ? num2(i.payout) : null, open: !!i.open, isOtc: i.otc !== false })),
     })
   }
   const key = otcKeyOf(req)
@@ -544,7 +546,27 @@ app.post('/api/otc/live', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
 }))
 
 
-// ── ফুটপ্রিন্ট: OTC (ওয়ার্কারের টিক) ও ক্রিপ্টো (Binance আসল ট্রেড) ──────────────────
+// লাইভ ক্যান্ডেল + ফুটপ্রিন্ট এক কলে (OTC ও Quotex রিয়েল মার্কেট)। একই পেয়ারের সবার কল ৩৫০ms-এ এক করা হয়।
+const otcStreamCache = new Map()
+app.post('/api/otc/stream', auth, streamLimiter, ah(async (req, res) => {
+  const symbol = String(req.body?.symbol || '').trim()
+  if (!/^[A-Za-z0-9_#./\-]{2,32}$/.test(symbol)) return res.json({ ok: false, error: 'otc_symbol' })
+  if (!workerOn()) return res.json({ ok: false, error: 'otc_nolive' })
+  const wantFp = !!req.body?.fp
+  const n = Math.min(40, Math.max(6, Math.floor(num2(req.body?.n) || 30)))
+  const key = `${symbol}|${wantFp ? n : 0}`
+  let ent = otcStreamCache.get(key)
+  if (!ent || Date.now() - ent.at > 350) {
+    ent = { at: Date.now(), p: workerCall(`/stream?symbol=${encodeURIComponent(symbol)}&fp=${wantFp ? 1 : 0}&n=${n}`, 'GET', null, 14000) }
+    otcStreamCache.set(key, ent)
+    if (otcStreamCache.size > 150) otcStreamCache.delete(otcStreamCache.keys().next().value)
+  }
+  const w = await ent.p
+  if (!w.ok) return res.json({ ok: false, error: w.error || 'otc_down', message: w.status || w.message || '' })
+  res.json({ ok: true, candle: w.candle || null, prev: w.prev || null, price: w.price ?? null, age: w.age ?? null, fp: w.fp || null })
+}))
+
+// ── ফুটপ্রিন্ট: OTC (ওয়ার্কারের টিক) ও ক্রিপ্টো (Binance/Kraken আসল ট্রেড) ──────────────────
 const otcFpCache = new Map()
 app.post('/api/otc/footprint', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
   const symbol = String(req.body?.symbol || '').trim()
@@ -636,24 +658,91 @@ async function bnRefresh(st) {
   st.at = Date.now()
 }
 
-app.post('/api/fp/crypto', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
+// Kraken (keyless, পাবলিক ট্রেড): Binance আপনার সার্ভারের অঞ্চলে বন্ধ থাকলে এটাই ফলব্যাক। ট্রেডের দিক (b/s) আসল।
+const KR_PAIRS = { BTC: 'XBTUSD', ETH: 'ETHUSD', LTC: 'LTCUSD', XRP: 'XRPUSD', DOGE: 'XDGUSD', SOL: 'SOLUSD' }
+async function krGet(pair, since) {
+  const r = await fetch(`https://api.kraken.com/0/public/Trades?pair=${pair}&since=${since}&count=1000`, { signal: AbortSignal.timeout(8000) })
+  if (!r.ok) throw new Error(`kraken ${r.status}`)
+  const j = await r.json()
+  if (j.error && j.error.length) throw new Error(`kraken ${String(j.error[0]).slice(0, 40)}`)
+  const key = Object.keys(j.result || {}).find((k) => k !== 'last')
+  return { trades: (key && j.result[key]) || [], last: String(j.result?.last || '') }
+}
+async function krRefresh(st) {
+  const pair = KR_PAIRS[st.base]
+  if (!pair) throw new Error('kraken: pair নেই')
+  const first = !st.krLast
+  const winStart = Date.now() - BN_WINDOW_MIN * 60000
+  let since = st.krLast || String(BigInt(winStart) * 1000000n)
+  const raw = []
+  for (let i = 0; i < 8; i++) {
+    const p = await krGet(pair, since)
+    for (const t of p.trades) raw.push([+t[0], +t[1], Math.floor(+t[2]), t[3] === 'b'])
+    if (p.last) since = p.last
+    if (p.trades.length < 1000) break
+  }
+  st.krLast = since
+  st.kl = st.kl || new Map()
+  for (const [px, q, tm, buy] of raw) {
+    const m = Math.floor(tm / 60) * 60
+    const k = st.kl.get(m) || { time: m, open: px, high: px, low: px, close: px, vol: 0, takerBuy: 0 }
+    st.kl.set(m, k)
+    k.high = Math.max(k.high, px); k.low = Math.min(k.low, px); k.close = px
+    k.vol += q
+    if (buy) k.takerBuy += q
+  }
+  if (!st.step) {
+    const rs = [...st.kl.values()].map((k) => k.high - k.low).filter((x) => x > 0).sort((a, b) => a - b)
+    const last = raw.length ? raw[raw.length - 1][0] : 1
+    st.step = niceStep((rs[Math.floor(rs.length / 2)] || last * 0.0005) / 8)
+  }
+  for (const [px, q, tm, buy] of raw) {
+    const m = Math.floor(tm / 60) * 60
+    const rec = st.min.get(m) || new Map()
+    st.min.set(m, rec)
+    const idx = Math.floor(px / st.step)
+    const cell = rec.get(idx) || [0, 0]
+    rec.set(idx, cell)
+    if (buy) cell[0] += q; else cell[1] += q
+  }
+  if (first) st.firstMin = Math.floor(winStart / 60000) * 60
+  const cutoff = Math.floor(Date.now() / 1000) - (BN_WINDOW_MIN + 2) * 60
+  for (const k of [...st.kl.keys()]) if (k < cutoff) st.kl.delete(k)
+  for (const k of [...st.min.keys()]) if (k < cutoff) st.min.delete(k)
+  st.klines = [...st.kl.values()].sort((a, b) => a.time - b.time)
+  if (!st.klines.length) throw new Error('kraken: ডেটা নেই')
+  st.at = Date.now()
+}
+// আগে Binance; কখনো সফল না হলে Kraken (একবার Kraken ধরলে এই স্টেটে সেটাই)
+async function fpRefresh(st) {
+  if (st.src !== 'kr') {
+    try { await bnRefresh(st); st.src = 'bn'; return } catch (e) {
+      if (st.src === 'bn') throw e
+      st.bnErr = String(e?.message || e).slice(0, 60)
+    }
+  }
+  await krRefresh(st)
+  st.src = 'kr'
+}
+
+app.post('/api/fp/crypto', auth, streamLimiter, ah(async (req, res) => {
   const base = String(req.body?.symbol || '').toUpperCase().split('/')[0]
   if (!BN_SYMS.has(base)) return res.json({ ok: false, error: 'fp_symbol' })
   const sym = `${base}USDT`
   let st = bnStates.get(sym)
   if (!st) {
     if (bnStates.size >= 15) bnStates.delete(bnStates.keys().next().value)
-    st = { sym, min: new Map(), lastId: 0, step: 0, klines: [], at: 0, busy: null, used: Date.now(), firstMin: 0 }
+    st = { sym, base, min: new Map(), lastId: 0, step: 0, klines: [], at: 0, busy: null, used: Date.now(), firstMin: 0, src: '' }
     bnStates.set(sym, st)
   }
   st.used = Date.now()
   try {
-    if (Date.now() - st.at > 1500) {
-      st.busy = st.busy || bnRefresh(st).finally(() => { st.busy = null })
+    if (Date.now() - st.at > 1000) {
+      st.busy = st.busy || fpRefresh(st).finally(() => { st.busy = null })
       await st.busy
     } else if (st.busy) await st.busy
   } catch (e) {
-    return res.json({ ok: false, error: 'fp_down', message: String(e?.message || e).slice(0, 80) })
+    return res.json({ ok: false, error: 'fp_down', message: `${st.bnErr ? st.bnErr + ' | ' : ''}${String(e?.message || e)}`.slice(0, 120) })
   }
   const candles = st.klines.slice(-BN_WINDOW_MIN).map((k) => {
     const rec = st.min.get(k.time)
@@ -663,7 +752,7 @@ app.post('/api/fp/crypto', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
     const sell = Math.max(0, k.vol - k.takerBuy)
     return { time: k.time, open: k.open, high: k.high, low: k.low, close: k.close, est: false, partial: partial || !levels.length, step: st.step, levels, buy: +buy.toFixed(4), sell: +sell.toFixed(4), sent: null }
   })
-  res.json({ ok: true, source: 'binance', step: st.step, sentNow: null, candles })
+  res.json({ ok: true, source: st.src === 'kr' ? 'kraken' : 'binance', step: st.step, sentNow: null, candles })
 }))
 setInterval(() => {
   const now = Date.now()
