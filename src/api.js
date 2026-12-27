@@ -77,9 +77,9 @@ export const saveOtcKey = (k) => store.set(KEYS.otc, String(k || '').trim())
 // OTC পেয়ার তালিকার ক্যাশ (৬ ঘণ্টা) — প্রতিবার অ্যাপ খুললে কোটা খরচ না করতে
 export const loadOtcList = () => {
   const v = store.get(KEYS.otcList, null)
-  return v && Array.isArray(v.list) ? v : { at: 0, list: [] }
+  return v && Array.isArray(v.list) ? { ...v, real: v.real && typeof v.real === 'object' ? v.real : {} } : { at: 0, list: [], real: {} }
 }
-export const saveOtcList = (list) => store.set(KEYS.otcList, { at: Date.now(), list })
+export const saveOtcList = (list, real) => store.set(KEYS.otcList, { at: Date.now(), list, real: real || {} })
 export const clearOtcList = () => store.del(KEYS.otcList)
 
 // ── ব্যাকএন্ড কল ─────────────────────────────────────────
@@ -172,9 +172,30 @@ async function tdGet(path, ms = 6000) {
  * ১ মিনিটের ক্যান্ডেল (পুরোনো → নতুন, UTC সময়)। শেষটি চলমান ক্যান্ডেল হতে পারে —
  * ইঞ্জিনের closedCandles() সেটা বাদ দেয়।
  */
+// রিয়েল মার্কেট (যেমন EUR/USD) যদি Quotex-এ খোলা থাকে → Quotex-এর নিজের ক্যান্ডেল (OTC-র মতোই); না হলে Twelve Data।
+let QX_REAL = {}
+export const setQxReal = (m) => { QX_REAL = m && typeof m === 'object' ? m : {} }
+export const qxRealOf = (tdSym) => (loadOtcWorker() ? QX_REAL[tdSym] || null : null)
+// Quotex-এর রিয়েল সিম্বল (EURUSD, BTCUSD) → অ্যাপের নাম (EUR/USD, BTC/USD)
+export const qxToTd = (s) => {
+  const x = String(s || '')
+  if (/^[A-Z]{6}$/.test(x)) return `${x.slice(0, 3)}/${x.slice(3)}`
+  if (/^[A-Z]{3,5}USD$/.test(x)) return `${x.slice(0, -3)}/USD`
+  return ''
+}
+
 export async function fetchCandles(symbol, apikey, { interval = '1min', size = 150, fresh = false } = {}) {
   if (isOtcSymbol(symbol)) return fetchOtcCandles(symbol, { size, fresh })
-  if (!apikey) return { ok: false, error: 'td_nokey' }
+  let qxFail = null
+  const qx = qxRealOf(symbol)
+  if (qx && interval === '1min') {
+    const r = await fetchOtcCandles(OTC_PREFIX + qx, { size, fresh })
+    if (r.ok && r.candles.length >= Math.min(30, size)) return { ...r, src: 'qx' }
+    qxFail = r
+  }
+  const tdk = apikey === 'otc' ? loadTwelveKey() : apikey
+  if (!tdk) return qxFail || { ok: false, error: 'td_nokey' }
+  apikey = tdk
   const q = `/time_series?symbol=${encodeURIComponent(symbol)}&interval=${interval}&outputsize=${size}&timezone=UTC&order=ASC&apikey=${encodeURIComponent(apikey)}`
   const r = await tdGet(q, 6000)
   const d = r.data || {}
@@ -202,7 +223,7 @@ export async function fetchOtcCandles(symbol, { size = 150, fresh = false } = {}
     const t = Number(c.time)
     if (!Number.isFinite(t)) continue
     // time = ওপেনিং সেকেন্ড (UTC); datetime = টুইলভ ডেটার ফরম্যাটে (UTC)
-    out.push({ time: t, datetime: new Date(t * 1000).toISOString().slice(0, 19).replace('T', ' '), open: c.open, high: c.high, low: c.low, close: c.close })
+    out.push({ time: t, datetime: new Date(t * 1000).toISOString().slice(0, 19).replace('T', ' '), open: c.open, high: c.high, low: c.low, close: c.close, ticks: c.ticks })
   }
   if (!out.length) return { ok: false, error: 'otc_empty' }
   return { ok: true, candles: out }
@@ -234,12 +255,18 @@ export async function fetchOtcMarkets(key) {
       }
     })
     .sort((a, b) => a.name.localeCompare(b.name))
-  return { ok: true, list }
+  const real = {}
+  for (const i of r.symbols || []) {
+    if (i && i.isOtc === false && i.open !== false) { const td = qxToTd(i.symbol); if (td) real[td] = i.symbol }
+  }
+  return { ok: true, list, real }
 }
 
 // OTC সার্ভার সংযোগের অবস্থা (শুধু ওয়ার্কার মোডে অর্থবহ)
 export const fetchOtcFootprint = (symbol) => call('/api/otc/footprint', { symbol }, { timeout: 9000, retry: false })
 export const fetchCryptoFootprint = (symbol) => call('/api/fp/crypto', { symbol }, { timeout: 12000, retry: false })
+// লাইভ ক্যান্ডেল + ফুটপ্রিন্ট এক কলে (প্রতি ~১ সেকেন্ডে)
+export const fetchOtcStream = (symbol, { fp = false, n = 30 } = {}) => call('/api/otc/stream', { symbol, fp, n }, { timeout: 5000, retry: false })
 export const fetchOtcLive = (symbol) => call('/api/otc/live', { symbol }, { timeout: 6000, retry: false })
 export const fetchOtcStatus = () => call('/api/otc/status', {}, { timeout: 15000, retry: false })
 
