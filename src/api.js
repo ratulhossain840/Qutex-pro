@@ -238,6 +238,8 @@ export async function fetchOtcMarkets(key) {
 }
 
 // OTC সার্ভার সংযোগের অবস্থা (শুধু ওয়ার্কার মোডে অর্থবহ)
+export const fetchOtcFootprint = (symbol) => call('/api/otc/footprint', { symbol }, { timeout: 9000, retry: false })
+export const fetchCryptoFootprint = (symbol) => call('/api/fp/crypto', { symbol }, { timeout: 12000, retry: false })
 export const fetchOtcLive = (symbol) => call('/api/otc/live', { symbol }, { timeout: 6000, retry: false })
 export const fetchOtcStatus = () => call('/api/otc/status', {}, { timeout: 15000, retry: false })
 
