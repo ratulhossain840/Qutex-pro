@@ -261,6 +261,8 @@ class Engine:
                 continue
             except (Exception, SystemExit) as e:  # noqa: BLE001
                 set_status("disconnected", f"{type(e).__name__}: {e}")
+                if "token_rejected=1" in str(e):
+                    backoff = max(backoff, 60)  # টোকেন বাতিল হলে ঘন ঘন চেষ্টা নয় — Quotex আরও আটকাতে পারে
             finally:
                 await self._close()
             RECONNECT.wait(timeout=backoff)
