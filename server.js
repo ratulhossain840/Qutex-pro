@@ -861,7 +861,7 @@ Promise.all([import('./src/signalEngine.js'), import('./src/footprint.js')])
   .catch((e) => console.error('autopilot engine NOT loaded (src/ ফাইল Dockerfile-এ COPY হয়েছে?):', e?.message))
 
 const autoRef = () => db.collection('system').doc('auto_trade')
-const AUTO_DEF = { enabled: false, symbol: '', name: '', base: 1, step: 0, maxSteps: 5, mult: 2, minGrade: 'B', wins: 0, losses: 0, busted: 0, net: 0, trades: 0 }
+const AUTO_DEF = { enabled: false, symbol: '', name: '', base: 1, step: 0, maxSteps: 5, mult: 2, grades: ['A', 'B', 'C'], wins: 0, losses: 0, busted: 0, net: 0, trades: 0 }
 let AUTO = { ...AUTO_DEF }
 let autoOpen = null // { tid, step, amount, dir, symbol, grade, at }
 let autoLoaded = false
@@ -873,7 +873,7 @@ async function autoLoad() {
   autoLoaded = true
   try {
     const d = await autoRef().get()
-    if (d.exists) { const { at, ...rest } = d.data(); AUTO = { ...AUTO_DEF, ...rest, enabled: false } } // রিস্টার্টে সবসময় বন্ধ থেকে শুরু
+    if (d.exists) { const { at, minGrade, ...rest } = d.data(); AUTO = { ...AUTO_DEF, ...rest, enabled: false }; if (!Array.isArray(AUTO.grades) || !AUTO.grades.length) AUTO.grades = ['A', 'B', 'C'] } // রিস্টার্টে সবসময় বন্ধ থেকে শুরু
   } catch (e) { console.error('auto load error:', e?.message) }
 }
 const autoSave = () => { const { ...d } = AUTO; return autoRef().set({ ...d, at: FieldValue.serverTimestamp() }).catch((e) => console.error('auto save error:', e?.message)) }
@@ -881,7 +881,7 @@ const autoTell = async (t, extra = {}) => { for (const a of ADMIN_IDS) await sen
 const autoKbLazy = () => ({ reply_markup: autoKb() })
 const gradeRank = { A: 3, B: 2, C: 1 }
 const autoState = () => ({
-  ok: true, enabled: AUTO.enabled, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, minGrade: AUTO.minGrade,
+  ok: true, enabled: AUTO.enabled, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades,
   next: autoAmount(), step: AUTO.step + 1, maxSteps: AUTO.maxSteps, open: autoOpen ? { dir: autoOpen.dir, amount: autoOpen.amount, symbol: autoOpen.symbol } : null,
   wins: AUTO.wins, losses: AUTO.losses, busted: AUTO.busted, net: AUTO.net, trades: AUTO.trades, engine: !!ENG,
   log: autoLog.slice(-10).reverse(),
@@ -920,10 +920,11 @@ async function autoPilot() {
   const usePre = (Date.now() / 1000) % 60 >= 50 && ENG.candleTime(candles[candles.length - 1]) === curStart
   const closed = usePre ? candles : ENG.closedCandles(candles)
   if (closed.length < ENG.MIN_CANDLES) { alog(`ক্যান্ডেল কম (${closed.length})`); return }
-  const res = ENG.runSignalEngine(closed, { minGrade: AUTO.minGrade, raw: usePre })
+  const lowest = ['C', 'B', 'A'].find((g) => AUTO.grades.includes(g)) || 'C'
+  const res = ENG.runSignalEngine(closed, { minGrade: lowest, raw: usePre })
   if (!res.direction) { alog(`সিগনাল নেই${res.reason ? ' · ' + res.reason : ''}`); return }
   const grade = res.grade || 'C'
-  if (gradeRank[grade] < gradeRank[AUTO.minGrade]) { alog(`গ্রেড ${grade} কম`); return }
+  if (!AUTO.grades.includes(grade)) { alog(`${res.direction} গ্রেড ${grade} — বাছা গ্রেডে নেই (${AUTO.grades.join('/')})`); return }
   const an = sw.ok && sw.fp?.candles?.length ? FPM.analyzeFootprint({ source: 'ticks', align: true, step: sw.fp.step, candles: sw.fp.candles }, { nowMs: Date.now() }) : null
   const sp = FPM.fpSupport(an, res.direction)
   if (!sp.ok) { alog(`${res.direction} ${grade}+ — ট্রেড নয়: ${sp.why}`); return }
@@ -952,19 +953,23 @@ async function autoApply(b) {
     if (!(n >= 1 && n <= 6)) return { err: 'অ্যামাউন্ট ১–৬' }
     AUTO.base = n; AUTO.step = 0
   }
-  if (b.grade !== undefined) {
+  if (b.grade !== undefined) { // টগল: A/B/C চাপলে বাছাইয়ে যোগ/বাদ; 'ALL' = তিনটিই
     const g = String(b.grade).toUpperCase()
-    if (!['A', 'B', 'C'].includes(g)) return { err: 'গ্রেড A/B/C' }
-    AUTO.minGrade = g
+    if (g === 'ALL') AUTO.grades = ['A', 'B', 'C']
+    else if (['A', 'B', 'C'].includes(g)) {
+      const set = new Set(AUTO.grades)
+      if (set.has(g)) { if (set.size === 1) return { err: 'অন্তত একটি গ্রেড চালু রাখুন' }; set.delete(g) } else set.add(g)
+      AUTO.grades = ['A', 'B', 'C'].filter((x) => set.has(x))
+    } else return { err: 'গ্রেড A/B/C' }
   }
-  if (b.reset) { AUTO = { ...AUTO_DEF, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, minGrade: AUTO.minGrade }; autoOpen = null; autoLog.length = 0 }
+  if (b.reset) { AUTO = { ...AUTO_DEF, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades }; autoOpen = null; autoLog.length = 0 }
   if (b.enabled === true) {
     if (!AUTO.symbol) return { err: 'আগে মার্কেট বাছুন' }
     if (!workerOn()) return { err: 'OTC ওয়ার্কার চালু নেই' }
     const st = await workerCall('/status', 'GET', null, 8000)
     if (st.status !== 'connected' || st.healthy !== true) return { err: 'Quotex থেকে ডেটা আসছে না — আগে OTC ঠিক করুন' }
     AUTO.enabled = true
-    alog(`চালু · ${AUTO.name || AUTO.symbol} · $${AUTO.base} · গ্রেড ${AUTO.minGrade}+`)
+    alog(`চালু · ${AUTO.name || AUTO.symbol} · $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+`)
   } else if (b.enabled === false) { AUTO.enabled = false; alog('বন্ধ করা হয়েছে') }
   await autoSave()
   return out
@@ -1019,14 +1024,14 @@ setInterval(() => autoTick().catch((e) => console.error('auto tick error:', e?.m
 const SSID_HELP = '🔑 <b>নতুন SSID দেওয়ার নিয়ম</b>\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) কপি হলে Quotex ট্যাবটা <b>বন্ধ করুন</b> (লগআউট নয়)\n৪) এখানে পাঠান:\n<code>/otcssid টোকেন</code>'
 function autoText() {
   const wr = AUTO.wins + AUTO.losses ? Math.round((AUTO.wins * 100) / (AUTO.wins + AUTO.losses)) : 0
-  return `🤖 <b>অটো-ট্রেড (শুধু ডেমো)</b>: ${AUTO.enabled ? '🟢 চালু' : '🔴 বন্ধ'}\nমার্কেট: ${esc(AUTO.name || AUTO.symbol || '— মিনি অ্যাপ থেকে বাছুন')}\nপরের অ্যামাউন্ট: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps}) · শুরু $${AUTO.base} · গ্রেড ${AUTO.minGrade}+${autoOpen ? '\n⏳ ট্রেড চলছে: ' + (autoOpen.dir === 'call' ? '▲' : '▼') + ' $' + autoOpen.amount : ''}\nট্রেড ${AUTO.trades} · জিত ${AUTO.wins} · হার ${AUTO.losses} (${wr}%) · ৫-ধাপ ব্যর্থ ${AUTO.busted}\nনেট: ${AUTO.net >= 0 ? '+' : ''}$${AUTO.net}${autoLog.length ? '\nশেষ: ' + esc(autoLog[autoLog.length - 1].msg) : ''}`
+  return `🤖 <b>অটো-ট্রেড (শুধু ডেমো)</b>: ${AUTO.enabled ? '🟢 চালু' : '🔴 বন্ধ'}\nমার্কেট: ${esc(AUTO.name || AUTO.symbol || '— মিনি অ্যাপ থেকে বাছুন')}\nপরের অ্যামাউন্ট: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps}) · শুরু $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+${autoOpen ? '\n⏳ ট্রেড চলছে: ' + (autoOpen.dir === 'call' ? '▲' : '▼') + ' $' + autoOpen.amount : ''}\nট্রেড ${AUTO.trades} · জিত ${AUTO.wins} · হার ${AUTO.losses} (${wr}%) · ৫-ধাপ ব্যর্থ ${AUTO.busted}\nনেট: ${AUTO.net >= 0 ? '+' : ''}$${AUTO.net}${autoLog.length ? '\nশেষ: ' + esc(autoLog[autoLog.length - 1].msg) : ''}`
 }
 function autoKb() {
   const on = AUTO.enabled
   return { inline_keyboard: [
     [{ text: on ? '⏹ বন্ধ করুন' : '▶️ চালু করুন', callback_data: on ? 'au:off' : 'au:on' }, { text: '🔄 রিফ্রেশ', callback_data: 'au:st' }],
     [1, 2, 3, 5].map((n) => ({ text: (AUTO.base === n ? '✅ ' : '') + '$' + n, callback_data: 'au:b' + n })),
-    ['A', 'B', 'C'].map((g) => ({ text: (AUTO.minGrade === g ? '✅ ' : '') + 'গ্রেড ' + g + '+', callback_data: 'au:g' + g })),
+    [...['A', 'B', 'C'].map((g) => ({ text: (AUTO.grades.includes(g) ? '✅ ' : '⬜ ') + g, callback_data: 'au:g' + g })), { text: 'সব', callback_data: 'au:gALL' }],
     [{ text: '♻️ হিসাব রিসেট', callback_data: 'au:rs' }, { text: '📡 OTC স্ট্যাটাস', callback_data: 'ot:st' }],
   ] }
 }
@@ -1061,7 +1066,7 @@ async function menuCallback(cb, data) {
     else if (k === 'off') r = await autoApply({ enabled: false })
     else if (k === 'rs') r = await autoApply({ reset: true })
     else if (/^b\d$/.test(k)) r = await autoApply({ base: Number(k.slice(1)) })
-    else if (/^g[ABC]$/.test(k)) r = await autoApply({ grade: k.slice(1) })
+    else if (/^g(A|B|C|ALL)$/.test(k)) r = await autoApply({ grade: k.slice(1) })
     await ack(r.err ? '⚠️ ' + r.err : k === 'on' ? '🟢 চালু' : k === 'off' ? '🔴 বন্ধ' : '✅')
     await edit(autoText() + (r.err ? `\n\n⚠️ ${esc(r.err)}` : ''), autoKb())
     return
