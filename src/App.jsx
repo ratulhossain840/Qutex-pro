@@ -23,7 +23,7 @@ import {
   tgReady, tgUserLang, inTelegram, haptic, openLink, store, KEYS,
   loadGeminiKeys, saveGeminiKeys, loadTwelveKey, saveTwelveKey,
   loadOtcKey, saveOtcKey, loadOtcList, saveOtcList, clearOtcList, testOtcKey, fetchOtcMarkets, isOtcSymbol,
-  loadOtcWorker, saveOtcWorker, fetchOtcStatus, fetchOtcStream, fetchCryptoFootprint, setQxReal, qxRealOf,
+  loadOtcWorker, saveOtcWorker, fetchOtcStatus, fetchOtcStream, autoState, autoConfig, fetchCryptoFootprint, setQxReal, qxRealOf,
   getConfig, getMe, setLangRemote, consumeSignal, fetchCandles, testTwelveKey,
 } from './api'
 import { t, tErr, fmt, LANGS } from './i18n'
@@ -41,6 +41,7 @@ const appendFinal = (arr, c) => {
   const lt = candleTime(arr[arr.length - 1])
   return c.time > lt && c.time - lt <= 300 ? [...arr, toCandle(c)] : arr
 }
+
 
 // ইতিহাসের শেষ ক্যান্ডেলের সাথে লাইভ (চলমান) ক্যান্ডেল মেশায়: একই মিনিট হলে বদলায়, পরের মিনিট হলে যোগ করে
 function mergeLive(arr, lv) {
@@ -132,6 +133,10 @@ export default function App() {
   const [otcTest, setOtcTest] = useState(null)
   const [otcWorker, setOtcWorker] = useState(loadOtcWorker) // সার্ভারের নিজস্ব OTC সংযোগ থাকলে ইউজারের key লাগে না
   const [otcSt, setOtcSt] = useState(null)
+  const [auto, setAuto] = useState(null) // অ্যাডমিন অটো-ট্রেড অবস্থা (সার্ভার থেকে)
+  const [autoOpenP, setAutoOpenP] = useState(false)
+  const [autoBusy, setAutoBusy] = useState(false)
+  const [autoErr, setAutoErr] = useState('')
   const otcReady = otcWorker || !!otcKey
   const [otcMarkets, setOtcMarkets] = useState(() => (loadOtcKey() || loadOtcWorker() ? loadOtcList().list : []))
   // Quotex-এ খোলা রিয়েল পেয়ার (EUR/USD → EURUSD): থাকলে ক্যান্ডেল/লাইভ/ফুটপ্রিন্ট Quotex থেকে, না থাকলে Twelve Data
@@ -477,6 +482,23 @@ export default function App() {
   }, [now, trade, tdKey, otcKey, applyResult]) // eslint-disable-line
 
   // ── সিগনাল ──
+  // ── অ্যাডমিন অটো-ট্রেড প্যানেল: সার্ভার অবস্থা প্রতি ৩ সেকেন্ডে ──
+  useEffect(() => {
+    if (!me?.isAdmin || !autoOpenP) return undefined
+    let stop = false
+    const tick = async () => { const r = await autoState(); if (!stop && r.ok) setAuto(r) }
+    tick()
+    const id = setInterval(() => { if (!document.hidden) tick() }, 3000)
+    return () => { stop = true; clearInterval(id) }
+  }, [me?.isAdmin, autoOpenP])
+  const autoSet = async (patch) => {
+    setAutoBusy(true); setAutoErr('')
+    const r = await autoConfig(patch)
+    setAutoBusy(false)
+    if (r.ok) setAuto(r)
+    else { setAutoErr(r.error || 'ব্যর্থ'); if (r.symbol !== undefined) setAuto(r) }
+  }
+
   const generate = useCallback(async () => {
     if (busyRef.current) return
     if (!activeKey) { setShowSettings(true); setStatus({ k: market.otc ? 'st.needOtcKey' : 'st.needKey', extra: '' }); return }
@@ -863,6 +885,65 @@ export default function App() {
       </div>
 
 
+      {/* ── অটো-ট্রেড (শুধু অ্যাডমিন · ডেমো) ── */}
+      {me?.isAdmin && (
+        <div style={{ padding: '10px 12px 0' }}>
+          <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${auto?.enabled ? C.green : C.border}` }}>
+            <Btn onClick={() => setAutoOpenP((v) => !v)} style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'transparent', color: C.text, fontWeight: 800, fontSize: 12.5, padding: '2px 0' }}>
+              <span>🤖 অটো-ট্রেড (ডেমো · শুধু অ্যাডমিন){auto?.enabled ? ' · 🟢 চালু' : ''}</span><span style={{ color: C.muted }}>{autoOpenP ? '▲' : '▼'}</span>
+            </Btn>
+            {autoOpenP && (
+              <div style={{ marginTop: 8, fontSize: 11.5, color: C.text }}>
+                {!auto && <div style={{ color: C.muted, textAlign: 'center', padding: 8 }}>⏳</div>}
+                {auto && (
+                  <>
+                    <div style={{ color: C.muted, marginBottom: 6 }}>
+                      মার্কেট: <b style={{ color: C.text }}>{auto.name || auto.symbol || '— বাছা হয়নি'}</b>
+                      {qxSym && qxSym !== auto.symbol && (
+                        <Btn disabled={autoBusy} onClick={() => autoSet({ symbol: qxSym, name: market.name })} style={{ marginLeft: 8, padding: '4px 9px', borderRadius: 6, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>
+                          এই মার্কেট ({market.name}) বাছুন
+                        </Btn>
+                      )}
+                    </div>
+                    {!qxSym && <div style={{ color: C.gold, marginBottom: 6 }}>⚠️ এখন বাছা মার্কেট Quotex-এ নেই — OTC বা Quotex-রিয়েল মার্কেট বাছুন।</div>}
+                    <Btn disabled={autoBusy || (!auto.enabled && !auto.symbol)} onClick={() => autoSet({ enabled: !auto.enabled })} style={{ width: '100%', padding: 13, borderRadius: 8, fontWeight: 800, fontSize: 13, background: auto.enabled ? C.red : C.green, color: '#000', opacity: autoBusy ? 0.6 : 1 }}>
+                      {auto.enabled ? '⏹ অটো-ট্রেড বন্ধ করুন' : '▶️ অটো-ট্রেড চালু করুন'}
+                    </Btn>
+                    {autoErr && <div style={{ color: C.red, marginTop: 6 }}>⚠️ {autoErr}</div>}
+                    <div style={{ display: 'flex', gap: 6, marginTop: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <span style={{ color: C.muted }}>শুরু:</span>
+                      {[1, 2, 3, 5].map((n) => (
+                        <Btn key={n} disabled={autoBusy} onClick={() => autoSet({ base: n })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: auto.base === n ? C.blue : C.panel, color: auto.base === n ? '#000' : C.text, border: `1px solid ${C.border}` }}>${n}</Btn>
+                      ))}
+                      <span style={{ color: C.muted, marginLeft: 6 }}>গ্রেড:</span>
+                      {['A', 'B', 'C'].map((g) => (
+                        <Btn key={g} disabled={autoBusy} onClick={() => autoSet({ grade: g })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: auto.minGrade === g ? C.blue : C.panel, color: auto.minGrade === g ? '#000' : C.text, border: `1px solid ${C.border}` }}>{g}+</Btn>
+                      ))}
+                    </div>
+                    <div style={{ marginTop: 8, color: C.muted }}>
+                      পরের ট্রেড: <b style={{ color: C.text }}>${auto.next}</b> (ধাপ {auto.step}/{auto.maxSteps}) · ট্রেড {auto.trades} · <span style={{ color: C.green }}>জিত {auto.wins}</span> · <span style={{ color: C.red }}>হার {auto.losses}</span> · ৫-ধাপ ব্যর্থ {auto.busted}
+                      <br />নেট: <b style={{ color: auto.net >= 0 ? C.green : C.red }}>{auto.net >= 0 ? '+' : ''}${auto.net}</b>
+                      {auto.open && <span style={{ color: C.gold }}> · ⏳ ট্রেড চলছে: {auto.open.dir === 'call' ? '▲' : '▼'} ${auto.open.amount}</span>}
+                    </div>
+                    {!auto.engine && <div style={{ color: C.red, marginTop: 6 }}>⚠️ সার্ভারে সিগনাল ইঞ্জিন লোড হয়নি — Dockerfile আপডেট করে আবার ডিপ্লয় করুন।</div>}
+                    <div style={{ marginTop: 8, borderTop: `1px solid ${C.border}`, paddingTop: 6, color: C.muted, fontSize: 10.5, lineHeight: 1.6 }}>
+                      {(auto.log || []).length === 0 && <div>এখনো কিছু হয়নি। চালু করলে বট প্রতি মিনিটে নিজে সিগনাল দেখে ট্রেড নেবে।</div>}
+                      {(auto.log || []).map((l, i) => (
+                        <div key={i}>{new Date(l.t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · {l.msg}</div>
+                      ))}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                      <Btn disabled={autoBusy} onClick={() => autoSet({ reset: true })} style={{ padding: '6px 11px', borderRadius: 6, background: C.panel, color: C.muted, fontSize: 11, border: `1px solid ${C.border}` }}>♻️ হিসাব রিসেট</Btn>
+                    </div>
+                    <div style={{ marginTop: 6, color: C.muted, fontSize: 10 }}>অ্যাপ বন্ধ থাকলেও সার্ভার নিজে চালায়। বন্ধ করলে নতুন ট্রেড খোলা বন্ধ (চলমান ট্রেডের ফল আসবে)। শুধু ডেমো অ্যাকাউন্ট।</div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* ── ফুটপ্রিন্ট প্যানেল ── */}
       <div style={{ padding: '10px 12px 0' }}>
         <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${C.border}` }}>
@@ -987,7 +1068,7 @@ export default function App() {
                         {L(`sig.grade${sig.grade}`)}
                       </div>
                     )}
-                  </div>
+                                  </div>
                   <div style={{ textAlign: 'center', fontSize: 12, fontWeight: 800, color: C.gold, marginBottom: 8 }}>
                     {trade?.level > 1 ? L('sig.martingale', { n: trade.level, amt: fmt(trade.amount) }) : L('sig.trade', { amt: fmt(trade?.amount || curAmount) })}
                   </div>
