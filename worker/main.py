@@ -48,6 +48,8 @@ CREDS = {
     "password": os.getenv("QUOTEX_PASSWORD", "").strip(),
     "ssid": os.getenv("QUOTEX_SSID", "").strip(),
 }
+TRADES = []  # সাম্প্রতিক ডেমো ট্রেড (সর্বোচ্চ ৪০)
+TRADE_MAX_AMOUNT = 100.0
 PIN_EVENT = threading.Event()
 PIN_BOX = {"code": ""}
 RECONNECT = threading.Event()
@@ -794,6 +796,75 @@ class Engine:
             out["fp"] = self._fp_build(symbol, st, n)
         return out
 
+    # ── অটো-ট্রেড (শুধু ডেমো/PRACTICE) ───────────────────────────────
+    async def _trade(self, rec):
+        try:
+            wait = rec["entry"] - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if time.time() - rec["entry"] > 8:
+                rec["state"], rec["error"] = "skipped", "late"
+                return
+            c = self.client
+            if c is None or S["status"] != "connected":
+                rec["state"], rec["error"] = "skipped", "not_connected"
+                return
+            c.set_account_mode("PRACTICE")  # সবসময় ডেমো — রিয়েল কখনো নয়
+            try:
+                rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 8))
+            except Exception:  # noqa: BLE001
+                rec["balBefore"] = None
+            ok, info = await asyncio.wait_for(c.buy(rec["amount"], rec["symbol"], rec["dir"], rec["secs"]), 20)
+            if not ok:
+                rec["state"], rec["error"] = "failed", ("buy_rejected " + str(info))[:120]
+                return
+            oid = info.get("id") if isinstance(info, dict) else None
+            rec["state"], rec["oid"] = "open", str(oid) if oid else ""
+            if not oid:
+                rec["state"], rec["error"] = "unknown", "no_order_id"
+                return
+            res = await asyncio.wait_for(c.check_win(oid), rec["secs"] + 45)
+            win, profit = None, None
+            if isinstance(res, (tuple, list)) and res:
+                a = res[0]
+                win = (a is True) or (str(a).lower() == "win")
+                if len(res) > 1:
+                    try:
+                        profit = float(res[1])
+                    except Exception:  # noqa: BLE001
+                        profit = None
+            elif isinstance(res, bool):
+                win = res
+            if win is None:
+                rec["state"], rec["error"] = "unknown", "no_result"
+                return
+            rec["state"] = "win" if win else "loss"
+            rec["profit"] = profit
+            try:
+                rec["balAfter"] = float(await asyncio.wait_for(c.get_balance(), 8))
+            except Exception:  # noqa: BLE001
+                rec["balAfter"] = None
+        except asyncio.CancelledError:
+            rec["state"], rec["error"] = "unknown", "cancelled"
+            raise
+        except Exception as e:  # noqa: BLE001
+            if rec["state"] in ("pending", "open"):
+                rec["state"] = "failed" if rec["state"] == "pending" else "unknown"
+            rec["error"] = f"{type(e).__name__}: {e}"[:120]
+            log.warning("trade %s failed: %s", rec["tid"], rec["error"])
+
+    def start_trade(self, tid, symbol, direction, amount, entry):
+        with _lock:
+            if any(t["state"] in ("pending", "open") for t in TRADES):
+                return {"ok": False, "error": "busy"}
+            rec = {"tid": tid, "symbol": symbol, "dir": direction, "amount": amount, "secs": 60,
+                   "entry": entry, "state": "pending", "error": "", "oid": "", "profit": None,
+                   "balBefore": None, "balAfter": None, "at": time.time()}
+            TRADES.append(rec)
+            del TRADES[:-40]
+        asyncio.run_coroutine_threadsafe(self._trade(rec), self.loop)
+        return {"ok": True, "tid": tid}
+
     def stream(self, symbol, want_fp=False, n=30):
         fut = asyncio.run_coroutine_threadsafe(self._stream(symbol, want_fp, n), self.loop)
         return fut.result(timeout=30)
@@ -928,6 +999,9 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": "otc_error", "message": type(e).__name__})
             out.update({"ok": True, "now": time.time()})
             return self._send(200, out)
+        if u.path == "/trades":
+            with _lock:
+                return self._send(200, {"ok": True, "trades": [dict(t) for t in TRADES[-15:]]})
         if u.path == "/live":
             sym = (q.get("symbol") or [""])[0]
             if S["status"] != "connected":
@@ -986,6 +1060,26 @@ class H(BaseHTTPRequestHandler):
             CREDS["ssid"] = ssid
             RECONNECT.set()
             return self._send(200, {"ok": True})
+        if u.path == "/trade":
+            tid = re.sub(r"[^A-Za-z0-9_-]", "", str(b.get("tid", "")))[:40]
+            sym = str(b.get("symbol", "")).strip()
+            d = str(b.get("dir", "")).lower()
+            try:
+                amount = round(float(b.get("amount", 0)), 2)
+                entry = float(b.get("entry", 0))
+            except (TypeError, ValueError):
+                return self._send(200, {"ok": False, "error": "bad_args"})
+            known = {p["symbol"] for p in S["pairs"] if p["open"]}
+            if not tid or sym not in known or d not in ("call", "put"):
+                return self._send(200, {"ok": False, "error": "bad_args"})
+            if not (1 <= amount <= TRADE_MAX_AMOUNT):
+                return self._send(200, {"ok": False, "error": "bad_amount"})
+            now = time.time()
+            if not (now - 5 <= entry <= now + 90):
+                return self._send(200, {"ok": False, "error": "bad_entry"})
+            if S["status"] != "connected":
+                return self._send(200, {"ok": False, "error": "not_connected"})
+            return self._send(200, ENGINE.start_trade(tid, sym, d, amount, entry))
         if u.path == "/reconnect":
             RECONNECT.set()
             return self._send(200, {"ok": True})
