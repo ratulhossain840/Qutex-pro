@@ -291,7 +291,7 @@ export default function App() {
   // ── OTC সার্ভার সংযোগের অবস্থা (OTC মার্কেট বা সেটিংস খোলা থাকলে প্রতি মিনিটে) ──
   const loadOtcSt = async () => {
     const r = await fetchOtcStatus()
-    if (r.ok && r.worker) setOtcSt({ status: r.status, openPairs: r.openPairs })
+    if (r.ok && r.worker) setOtcSt({ status: r.status, healthy: r.healthy !== false, openPairs: r.openPairs })
   }
   useEffect(() => {
     if (!otcWorker || boot !== 'ok' || !(market.otc || showSettings)) return undefined
@@ -1069,8 +1069,8 @@ export default function App() {
               <span>{market.name}</span><span style={{ color: C.muted }}>▾</span>
             </Btn>
             {market.otc && otcWorker && otcSt && (
-              <div style={{ fontSize: 10.5, textAlign: 'center', color: otcSt.status === 'connected' ? C.green : C.red }}>
-                {otcSt.status === 'connected' ? L('otc.live', { n: otcSt.openPairs ?? 0 }) : L('otc.down')}
+              <div style={{ fontSize: 10.5, textAlign: 'center', color: otcSt.status === 'connected' && otcSt.healthy ? C.green : otcSt.status === 'connected' ? C.gold : C.red }}>
+                {otcSt.status === 'connected' && otcSt.healthy ? L('otc.live', { n: otcSt.openPairs ?? 0 }) : otcSt.status === 'connected' ? L('otc.stale') : L('otc.down')}
               </div>
             )}
 
@@ -1141,8 +1141,8 @@ export default function App() {
             <div style={{ fontSize: 10.5, color: C.muted, fontWeight: 700, marginTop: 6 }}>{otcWorker ? L('set.otc.titleServer') : L('set.otc.title')}</div>
             {otcWorker ? (
               <>
-                <div style={{ fontSize: 12, fontWeight: 700, color: otcSt == null ? C.muted : otcSt.status === 'connected' ? C.green : C.red }}>
-                  {otcSt == null ? '⏳' : otcSt.status === 'connected' ? L('otc.live', { n: otcSt.openPairs ?? 0 }) : L('otc.down')}
+                <div style={{ fontSize: 12, fontWeight: 700, color: otcSt == null ? C.muted : otcSt.status === 'connected' && otcSt.healthy ? C.green : otcSt.status === 'connected' ? C.gold : C.red }}>
+                  {otcSt == null ? '⏳' : otcSt.status === 'connected' && otcSt.healthy ? L('otc.live', { n: otcSt.openPairs ?? 0 }) : otcSt.status === 'connected' ? L('otc.stale') : L('otc.down')}
                 </div>
                 <div style={{ fontSize: 10.5, color: '#6b7280', lineHeight: 1.6 }}>{L('set.otc.serverHint')}</div>
                 <Btn onClick={async () => { setOtcSt(null); await loadOtcSt(); const r = await fetchOtcMarkets(''); if (r.ok) { saveOtcList(r.list); setOtcMarkets(r.list) } }} style={{ padding: '9px 12px', borderRadius: 8, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>{L('common.refresh')}</Btn>
