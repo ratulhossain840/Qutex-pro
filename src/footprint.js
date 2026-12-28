@@ -201,3 +201,19 @@ export function compositeProfile(candles, rows = 48) {
     source: real ? 'real' : 'proxy', bars: cs.length,
   }
 }
+
+// অটো-ট্রেডের জন্য ফুটপ্রিন্ট সমর্থন: শেষ বন্ধ ক্যান্ডেল (জয়ী + Δ), শেষ ৩, চলমান ক্যান্ডেল — ৪টির ৩টি (বা ৩টির ২টি) সিগনালের দিকে + উল্টো ডাইভারজেন্স নেই
+export function fpSupport(an, dir) {
+  if (!an || !an.cols || an.cols.length < 3 || an.reliable === false) return { ok: false, why: 'ফুটপ্রিন্ট ডেটা নেই' }
+  const d = dir === 'CALL' ? 1 : -1
+  const closed = an.cols.filter((c) => !c.forming)
+  const lc = closed[closed.length - 1]
+  const pts = []
+  if (lc) { pts.push(lc.winner); pts.push(Math.sign(lc.delta || 0)) }
+  if (an.summary.last3) pts.push(an.summary.last3.winner)
+  if (an.summary.now) pts.push(an.summary.now.winner)
+  const hit = pts.filter((v) => v === d).length
+  const need = pts.length >= 4 ? 3 : 2
+  if (an.divergence && (an.divergence === 'bear') === (d === 1)) return { ok: false, why: 'ডাইভারজেন্স উল্টো', hit, n: pts.length }
+  return { ok: hit >= need, why: hit >= need ? '' : `ফুটপ্রিন্ট সমর্থন করেনি (${hit}/${pts.length})`, hit, n: pts.length }
+}
