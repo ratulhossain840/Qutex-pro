@@ -898,14 +898,27 @@ export default function App() {
                 {auto && (
                   <>
                     <div style={{ color: C.muted, marginBottom: 6 }}>
-                      মার্কেট: <b style={{ color: C.text }}>{auto.name || auto.symbol || '— বাছা হয়নি'}</b>
+                      মার্কেট (যেকোনো সময় বদলানো যায়, চালু থাকলেও):
+                      <select
+                        value={auto.symbol || ''}
+                        disabled={autoBusy}
+                        onChange={(e) => {
+                          const v = e.target.value
+                          const m = otcMarkets.find((x) => x.td.replace(/^otc:/, '') === v)
+                          if (v) autoSet({ symbol: v, name: m ? m.name : v })
+                        }}
+                        style={{ display: 'block', width: '100%', marginTop: 4, padding: 10, borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 13 }}
+                      >
+                        {!auto.symbol && <option value="">— মার্কেট বাছুন —</option>}
+                        {auto.symbol && !otcMarkets.some((x) => x.td.replace(/^otc:/, '') === auto.symbol) && <option value={auto.symbol}>{auto.name || auto.symbol}</option>}
+                        {otcMarkets.map((x) => <option key={x.td} value={x.td.replace(/^otc:/, '')}>{x.name}</option>)}
+                      </select>
                       {qxSym && qxSym !== auto.symbol && (
-                        <Btn disabled={autoBusy} onClick={() => autoSet({ symbol: qxSym, name: market.name })} style={{ marginLeft: 8, padding: '4px 9px', borderRadius: 6, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>
-                          এই মার্কেট ({market.name}) বাছুন
+                        <Btn disabled={autoBusy} onClick={() => autoSet({ symbol: qxSym, name: market.name })} style={{ marginTop: 6, padding: '6px 10px', borderRadius: 6, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>
+                          চার্টে খোলা মার্কেট ({market.name}) বাছুন
                         </Btn>
                       )}
                     </div>
-                    {!qxSym && <div style={{ color: C.gold, marginBottom: 6 }}>⚠️ এখন বাছা মার্কেট Quotex-এ নেই — OTC বা Quotex-রিয়েল মার্কেট বাছুন।</div>}
                     <Btn disabled={autoBusy || (!auto.enabled && !auto.symbol)} onClick={() => autoSet({ enabled: !auto.enabled })} style={{ width: '100%', padding: 13, borderRadius: 8, fontWeight: 800, fontSize: 13, background: auto.enabled ? C.red : C.green, color: '#000', opacity: autoBusy ? 0.6 : 1 }}>
                       {auto.enabled ? '⏹ অটো-ট্রেড বন্ধ করুন' : '▶️ অটো-ট্রেড চালু করুন'}
                     </Btn>
