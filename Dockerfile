@@ -23,6 +23,8 @@ RUN git clone https://github.com/usmanch96/quotex-historical-data.git /opt/pq \
  && cd /opt/pq && git checkout 18f415d2af0165a2530b5f668dcc4f9637f58d06 && rm -rf .git
 
 COPY server.js ./
+# অটো-ট্রেড অটোপাইলট সার্ভারে সিগনাল ইঞ্জিন চালায় (ফ্রন্টএন্ডের একই ফাইল)
+COPY src/signalEngine.js src/volumeProfile.js src/footprint.js ./src/
 COPY worker ./worker
 COPY start.sh ./
 RUN chmod +x start.sh && mkdir -p /data
