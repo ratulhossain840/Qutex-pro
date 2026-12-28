@@ -929,9 +929,13 @@ export default function App() {
                         <Btn key={n} disabled={autoBusy} onClick={() => autoSet({ base: n })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: auto.base === n ? C.blue : C.panel, color: auto.base === n ? '#000' : C.text, border: `1px solid ${C.border}` }}>${n}</Btn>
                       ))}
                       <span style={{ color: C.muted, marginLeft: 6 }}>গ্রেড:</span>
-                      {['A', 'B', 'C'].map((g) => (
-                        <Btn key={g} disabled={autoBusy} onClick={() => autoSet({ grade: g })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: auto.minGrade === g ? C.blue : C.panel, color: auto.minGrade === g ? '#000' : C.text, border: `1px solid ${C.border}` }}>{g}+</Btn>
-                      ))}
+                      {['A', 'B', 'C'].map((g) => {
+                        const on = (auto.grades || []).includes(g)
+                        return (
+                          <Btn key={g} disabled={autoBusy} onClick={() => autoSet({ grade: g })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: on ? C.blue : C.panel, color: on ? '#000' : C.muted, border: `1px solid ${C.border}` }}>{on ? '✓ ' : ''}{g}</Btn>
+                        )
+                      })}
+                      <Btn disabled={autoBusy} onClick={() => autoSet({ grade: 'ALL' })} style={{ padding: '6px 11px', borderRadius: 6, fontSize: 11.5, background: C.panel, color: C.text, border: `1px solid ${C.border}` }}>সব</Btn>
                     </div>
                     <div style={{ marginTop: 8, color: C.muted }}>
                       পরের ট্রেড: <b style={{ color: C.text }}>${auto.next}</b> (ধাপ {auto.step}/{auto.maxSteps}) · ট্রেড {auto.trades} · <span style={{ color: C.green }}>জিত {auto.wins}</span> · <span style={{ color: C.red }}>হার {auto.losses}</span> · ৫-ধাপ ব্যর্থ {auto.busted}
