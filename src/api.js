@@ -267,6 +267,9 @@ export const fetchOtcFootprint = (symbol) => call('/api/otc/footprint', { symbol
 export const fetchCryptoFootprint = (symbol) => call('/api/fp/crypto', { symbol }, { timeout: 12000, retry: false })
 // লাইভ ক্যান্ডেল + ফুটপ্রিন্ট এক কলে (প্রতি ~১ সেকেন্ডে)
 export const fetchOtcStream = (symbol, { fp = false, n = 30 } = {}) => call('/api/otc/stream', { symbol, fp, n }, { timeout: 5000, retry: false })
+// অটো-ট্রেড (শুধু অ্যাডমিন, ডেমো): সিগনাল+ফুটপ্রিন্ট মিললে সার্ভারকে জানানো
+export const autoState = () => call('/api/auto/state', {}, { timeout: 8000, retry: false })
+export const autoConfig = (b) => call('/api/auto/config', b, { timeout: 15000, retry: false })
 export const fetchOtcLive = (symbol) => call('/api/otc/live', { symbol }, { timeout: 6000, retry: false })
 export const fetchOtcStatus = () => call('/api/otc/status', {}, { timeout: 15000, retry: false })
 
