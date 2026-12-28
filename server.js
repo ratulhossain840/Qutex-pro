@@ -763,7 +763,8 @@ setInterval(() => {
 app.post('/api/otc/status', ipLimiter, auth, otcLimiter, ah(async (req, res) => {
   if (!workerOn()) return res.json({ ok: true, worker: false })
   const st = await workerCall('/status', 'GET', null, 8000)
-  res.json({ ok: true, worker: true, status: st.status || 'unreachable', openPairs: st.openPairs ?? null, since: st.since ?? null })
+  const healthy = st.status === 'connected' && st.healthy !== false
+  res.json({ ok: true, worker: true, status: st.status || 'unreachable', healthy, openPairs: st.openPairs ?? null, realOpen: st.realOpen ?? null, since: st.since ?? null })
 }))
 
 // ── Quotex সেশন সংরক্ষণ (Firestore, এনক্রিপ্টেড) ────────────────────
@@ -811,6 +812,7 @@ async function otcSaveSession() {
 // ── অ্যাডমিনকে জানানো: সংযোগ হলে / কাটলে / PIN লাগলে ──────────────
 let otcDownSince = 0
 let otcAsked = false
+let otcAskedAt = 0
 let otcLast = ''
 let otcFails = 0
 async function otcMonitorTick() {
@@ -819,23 +821,29 @@ async function otcMonitorTick() {
   let cur
   if (!r.status) { if (++otcFails < 3) return; cur = 'unreachable' } else { otcFails = 0; cur = r.status }
   if (cur === 'connecting' || cur === 'starting') return
-  if (cur === 'connected') otcSaveSession().catch((e) => console.error('otc session save error:', e?.message))
-  // SSID মেয়াদ শেষ হলে (৩ মিনিটের বেশি সংযোগ নেই) নতুন SSID চেয়ে মেসেজ — একবারই
-  if (cur === 'connected') { otcDownSince = 0; otcAsked = false }
-  else if (cur === 'disconnected' || cur === 'no_credentials') {
+  const healthy = cur === 'connected' && r.healthy === true
+  if (healthy) otcSaveSession().catch((e) => console.error('otc session save error:', e?.message))
+  // সংযোগ "connected" দেখালেও ডেটা না এলে (জম্বি সেশন) সেটাও বন্ধ ধরা হয়
+  const bad = cur === 'disconnected' || cur === 'no_credentials' || (cur === 'connected' && r.healthy === false && (r.probeFails || 0) >= 1)
+  if (healthy) { otcDownSince = 0; otcAsked = false; otcAskedAt = 0 }
+  else if (bad) {
     if (!otcDownSince) otcDownSince = Date.now()
-    if (!otcAsked && Date.now() - otcDownSince > 3 * 60000) {
+    const due = !otcAsked ? Date.now() - otcDownSince > 2 * 60000 : Date.now() - otcAskedAt > 30 * 60000
+    if (due) {
       otcAsked = true
-      const ask = '🔑 <b>OTC-র জন্য নতুন SSID লাগবে</b>\nপুরোনো SSID-র মেয়াদ সম্ভবত শেষ।\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) আপনার "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) টোকেন কপি হলে Quotex ট্যাবটা <b>বন্ধ করুন</b> (লগআউট নয়)\n৪) এখানে পাঠান:\n<code>/otcssid টোকেন</code>\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)'
+      otcAskedAt = Date.now()
+      const why = r.error ? `\nকারণ: ${esc(r.error)}` : (r.probeErr ? `\nকারণ: ${esc(r.probeErr)}` : '')
+      const ask = `🔑 <b>OTC-র জন্য নতুন SSID লাগবে</b>\nQuotex ডেটা দিচ্ছে না — SSID-র মেয়াদ শেষ/বাতিল হয়েছে।${why}\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) কপি হলে Quotex ট্যাবটা <b>বন্ধ করুন</b> (লগআউট নয়)\n৪) এখানে পাঠান:\n<code>/otcssid টোকেন</code>\n(OTC ও Quotex-রিয়েল ডেটা বন্ধ; Twelve Data-র রিয়েল মার্কেট চলছে)`
       for (const a of ADMIN_IDS) await sendA(a, ask).catch(() => {})
     }
   }
+  if (cur === 'connected' && !healthy) { if (r.healthy === false && (r.probeFails || 0) >= 1) return; if (otcLast !== 'connected') return }
   if (cur === otcLast) return
   otcLast = cur
   const msgs = {
-    connected: `✅ <b>OTC লাইভ</b>\nQuotex (${esc(r.email)}) সংযুক্ত। খোলা OTC পেয়ার: ${esc(r.openPairs)}`,
+    connected: `✅ <b>OTC লাইভ</b> (ডেটা আসা যাচাই হয়েছে)\nQuotex (${esc(r.email)}) সংযুক্ত। খোলা OTC পেয়ার: ${esc(r.openPairs)} · রিয়েল (Quotex): ${esc(r.realOpen ?? 0)}`,
     pin_required: `🔐 <b>Quotex PIN লাগবে</b>\n${esc(r.pinPrompt || 'ইমেইলে একটি কোড গেছে')}\nকোডটি এভাবে পাঠান:\n<code>/otcpin 123456</code>`,
-    disconnected: `⚠️ <b>OTC বন্ধ</b> — Quotex সংযোগ কেটেছে, নিজে আবার চেষ্টা করছে।\nকারণ: ${esc(r.error || '—')}\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)`,
+    disconnected: `⚠️ <b>OTC বন্ধ</b> — Quotex সংযোগ/ডেটা বন্ধ, নিজে আবার চেষ্টা করছে।\nকারণ: ${esc(r.error || '—')}\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)`,
     no_credentials: '⚠️ <b>OTC:</b> Quotex লগইন তথ্য নেই।\n<code>/otclogin email password</code> পাঠান।',
     unreachable: '⚠️ <b>OTC ওয়ার্কার</b> সাড়া দিচ্ছে না (রিয়েল মার্কেট ঠিকঠাক চলছে)।',
   }
@@ -853,8 +861,11 @@ async function otcCommand(m, text, viaAdmin) {
   if (cmd === '/otcstatus') {
     const st = await workerCall('/status', 'GET', null, 8000)
     if (!st.status) { await say('⚠️ ওয়ার্কার সাড়া দিচ্ছে না।'); return }
-    const icon = st.status === 'connected' ? '🟢' : st.status === 'pin_required' ? '🔐' : '🔴'
-    await say(`${icon} <b>OTC</b>: ${esc(st.status)}\nঅ্যাকাউন্ট: ${esc(st.email || '—')} (${esc(st.mode)})\nখোলা OTC পেয়ার: ${esc(st.openPairs)}/${esc(st.pairs)}\nশেষ ক্যান্ডেল: ${st.lastCandleAgo == null ? '—' : st.lastCandleAgo + 's আগে'}${st.error ? '\nসমস্যা: ' + esc(st.error) : ''}`)
+    const ok = st.status === 'connected' && st.healthy === true
+    const icon = ok ? '🟢' : st.status === 'pin_required' ? '🔐' : st.status === 'connected' ? '🟠' : '🔴'
+    const verdict = ok ? 'ডেটা আসছে ✅' : st.status === 'connected' ? 'সকেট খোলা কিন্তু ডেটা আসছে না ❌ (SSID বাতিল হতে পারে)' : 'সংযোগ নেই ❌'
+    const ago = (v) => (v == null ? '—' : v + 's আগে')
+    await say(`${icon} <b>OTC</b>: ${esc(st.status)} — ${verdict}\nঅ্যাকাউন্ট: ${esc(st.email || '—')} (${esc(st.mode)})\nখোলা OTC পেয়ার: ${esc(st.openPairs)}/${esc(st.pairs)} · রিয়েল (Quotex) খোলা: ${esc(st.realOpen ?? 0)}\nশেষ লাইভ টিক: ${ago(st.lastTickAgo)}\nশেষ সফল ডেটা-পরীক্ষা: ${ago(st.probeOkAgo)} (ব্যর্থ: ${esc(st.probeFails || 0)})${st.probeErr ? '\nপরীক্ষার ত্রুটি: ' + esc(st.probeErr) : ''}${st.error ? '\nসমস্যা: ' + esc(st.error) : ''}`)
     return
   }
   if (cmd === '/otcreconnect') { const r = await workerCall('/reconnect', 'POST', {}, 8000); await say(r.ok ? '🔄 আবার সংযোগের চেষ্টা শুরু হলো।' : '⚠️ ব্যর্থ'); return }
