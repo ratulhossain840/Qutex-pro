@@ -142,6 +142,7 @@ const S = {
   'set.otc.titleServer': { bn: '📡 OTC ডেটা (সার্ভার থেকে)', en: '📡 OTC data (from server)' },
   'set.otc.serverHint': { bn: 'OTC ডেটা সার্ভার থেকে আসে — আপনার কোনো key লাগবে না। OTC পেয়ার সিলেক্ট করলেই OTC ডেটা চলে, বাকি সময় রিয়েল মার্কেট। OTC পেয়ার তালিকা ড্রপডাউনে নিজে থেকে আসে।', en: 'OTC data comes from the server — no key needed. OTC data is used only when you pick an OTC pair; otherwise the real market runs. OTC pairs appear in the dropdown automatically.' },
   'otc.live': { bn: '🟢 OTC লাইভ · খোলা পেয়ার: {n}', en: '🟢 OTC live · open pairs: {n}' },
+  'otc.stale': { bn: '🟠 OTC-তে ডেটা আসছে না — অ্যাডমিন ঠিক করছেন (রিয়েল মার্কেট চলছে)', en: '🟠 OTC data is not flowing — admin is fixing it (real market works)' },
   'otc.down': { bn: '🔴 OTC এখন বন্ধ (রিয়েল মার্কেট চলছে)', en: '🔴 OTC is down (real market works)' },
   'set.otc.title': { bn: '🔑 OTC Key (otcharts.com — Quotex OTC ডেটা)', en: '🔑 OTC Key (otcharts.com — Quotex OTC data)' },
   'set.otc.placeholder': { bn: 'আপনার otc_live_... key', en: 'Your otc_live_... key' },
