@@ -38,6 +38,10 @@ S = {
     "pinPrompt": "",
     "pairs": [],               # [{symbol,name,payout,open}]
     "lastCandleAt": 0,
+    "lastTickAt": 0,       # শেষ লাইভ টিক কখন এসেছে
+    "probeOkAt": 0,        # ডেটা-স্বাস্থ্য পরীক্ষা শেষ কবে সফল
+    "probeFails": 0,       # পরপর কতবার ব্যর্থ
+    "probeErr": "",
 }
 CREDS = {
     "email": os.getenv("QUOTEX_EMAIL", "").strip(),
@@ -287,6 +291,40 @@ class Engine:
             RECONNECT.clear()
             backoff = min(backoff * 2, 300)
 
+    async def _probe(self):
+        """আসল ডেটা-প্রবাহ পরীক্ষা: ছোট ক্যান্ডেল ব্যাচ আনা যায় কি না (সকেট খোলা থাকলেও জম্বি সেশন ধরা পড়ে)।"""
+        sym = None
+        for k in list(self.live_state):
+            sym = k
+            break
+        if sym is None:
+            with _lock:
+                op = [p for p in S["pairs"] if p.get("open") and p.get("otc")]
+            sym = op[0]["symbol"] if op else None
+        if sym is None:
+            return
+        try:
+            raw = await asyncio.wait_for(self._candles(sym, 60, 600, 10), 25)
+            if not raw:
+                raise TimeoutError("empty candles")
+            with _lock:
+                S["probeOkAt"] = S["lastCandleAt"] = time.time()
+                S["probeFails"] = 0
+                S["probeErr"] = ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            # সক্রিয় লাইভ মার্কেটে টিক এখনো আসছে — ডেটা ঠিক আছে ধরা হয়
+            if time.time() - S["lastTickAt"] < 20:
+                with _lock:
+                    S["probeOkAt"] = time.time()
+                    S["probeFails"] = 0
+                return
+            with _lock:
+                S["probeFails"] += 1
+                S["probeErr"] = f"{type(e).__name__}: {e}"[:80]
+            log.info("probe fail %d (%s): %s", S["probeFails"], sym, S["probeErr"])
+
     async def _close(self):
         c, self.client = self.client, None
         pt, self.pump_task = self.pump_task, None
@@ -344,15 +382,28 @@ class Engine:
         self.client = client
         with _lock:
             S["pairs"] = pairs
+            S["lastCandleAt"] = 0
+            S["lastTickAt"] = 0
+            S["probeOkAt"] = 0
+            S["probeFails"] = 0
+            S["probeErr"] = ""
         set_status("connected")
         self.pump_task = asyncio.ensure_future(self._pump(client))
+        next_probe = time.time() + 5
         while True:
-            await asyncio.sleep(15)
+            await asyncio.sleep(5)
             if RECONNECT.is_set():
                 RECONNECT.clear()
                 raise ReconnectRequested("reconnect requested")
             if not await client.check_connect():
                 raise RuntimeError("socket dropped")
+            if time.time() >= next_probe:
+                next_probe = time.time() + 30
+                await self._probe()
+                if S["probeFails"] >= 3:
+                    raise RuntimeError(
+                        "data_stale: সংযোগ খোলা কিন্তু Quotex ডেটা দিচ্ছে না — SSID বাতিল/মেয়াদ শেষ হতে পারে"
+                        + (f" ({S['probeErr']})" if S["probeErr"] else ""))
             self._live_gc(client)
             p = parse_instruments(getattr(client.api, "instruments", None))
             if p:
@@ -541,6 +592,7 @@ class Engine:
                 cell[1] += 0.5
         if ticks:
             S["lastCandleAt"] = now
+            S["lastTickAt"] = now
             st["rate_n"] += len(ticks)
         dt = now - st["rate_t"]
         if dt >= 10:
@@ -772,6 +824,12 @@ def status_payload():
             "openPairs": sum(1 for p in pairs if p["open"]),
             "realOpen": sum(1 for p in allp if not p.get("otc") and p["open"]),
             "lastCandleAgo": int(time.time() - S["lastCandleAt"]) if S["lastCandleAt"] else None,
+            "lastTickAgo": int(time.time() - S["lastTickAt"]) if S["lastTickAt"] else None,
+            "probeOkAgo": int(time.time() - S["probeOkAt"]) if S["probeOkAt"] else None,
+            "probeFails": S["probeFails"],
+            "probeErr": S["probeErr"],
+            "healthy": S["status"] == "connected" and S["probeFails"] < 2
+                       and (S["probeOkAt"] > 0 and time.time() - S["probeOkAt"] < 150),
             "uptime": int(time.time() - STARTED),
         }
 
