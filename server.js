@@ -861,8 +861,9 @@ Promise.all([import('./src/signalEngine.js'), import('./src/footprint.js')])
   .catch((e) => console.error('autopilot engine NOT loaded (src/ ফাইল Dockerfile-এ COPY হয়েছে?):', e?.message))
 
 const autoRef = () => db.collection('system').doc('auto_trade')
-const AUTO_DEF = { enabled: false, symbol: '', name: '', base: 1, step: 0, maxSteps: 5, mult: 2, grades: ['A', 'B', 'C'], fails: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0 }
+const AUTO_DEF = { enabled: false, mode: 'demo', symbol: '', name: '', base: 1, step: 0, maxSteps: 5, mult: 2, grades: ['A', 'B', 'C'], fails: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0 }
 let AUTO = { ...AUTO_DEF }
+AUTO.mode = 'demo'
 let autoOpen = null // { tid, step, amount, dir, symbol, grade, at }
 let autoLoaded = false
 const autoLog = []
@@ -873,7 +874,7 @@ async function autoLoad() {
   autoLoaded = true
   try {
     const d = await autoRef().get()
-    if (d.exists) { const { at, minGrade, ...rest } = d.data(); AUTO = { ...AUTO_DEF, ...rest, enabled: false }; if (!Array.isArray(AUTO.grades) || !AUTO.grades.length) AUTO.grades = ['A', 'B', 'C'] } // রিস্টার্টে সবসময় বন্ধ থেকে শুরু
+    if (d.exists) { const { at, minGrade, ...rest } = d.data(); AUTO = { ...AUTO_DEF, ...rest, enabled: false, mode: 'demo' }; if (rest.mode === 'real') AUTO = { ...AUTO, step: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0, fails: 0 }; if (!Array.isArray(AUTO.grades) || !AUTO.grades.length) AUTO.grades = ['A', 'B', 'C'] } // রিস্টার্টে সবসময় বন্ধ থেকে শুরু
   } catch (e) { console.error('auto load error:', e?.message) }
 }
 const autoSave = () => { const { ...d } = AUTO; return autoRef().set({ ...d, at: FieldValue.serverTimestamp() }).catch((e) => console.error('auto save error:', e?.message)) }
@@ -881,8 +882,8 @@ const autoTell = async (t, extra = {}) => { for (const a of ADMIN_IDS) await sen
 const autoKbLazy = () => ({ reply_markup: autoKb() })
 const gradeRank = { A: 3, B: 2, C: 1 }
 const autoState = () => ({
-  ok: true, enabled: AUTO.enabled, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades,
-  next: autoAmount(), step: AUTO.step + 1, maxSteps: AUTO.maxSteps, open: autoOpen ? { dir: autoOpen.dir, amount: autoOpen.amount, symbol: autoOpen.symbol } : null,
+  ok: true, enabled: AUTO.enabled, mode: AUTO.mode, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades,
+  next: autoAmount(), step: AUTO.step + 1, maxSteps: AUTO.maxSteps, open: autoOpen ? { dir: autoOpen.dir, amount: autoOpen.amount, symbol: autoOpen.symbol, mode: autoOpen.mode } : null,
   wins: AUTO.wins, losses: AUTO.losses, busted: AUTO.busted, net: AUTO.net, trades: AUTO.trades, engine: !!ENG,
   log: autoLog.slice(-10).reverse(),
 })
@@ -932,11 +933,11 @@ async function autoPilot() {
   const entry = res.entryTime && res.entryTime > nowS - 5 && res.entryTime < nowS + 90 ? res.entryTime : minStart + 60
   const amount = autoAmount()
   const tid = 'a' + Date.now().toString(36)
-  const r = await workerCall('/trade', 'POST', { tid, symbol: sym, dir, amount, entry }, 10000)
+  const r = await workerCall('/trade', 'POST', { tid, symbol: sym, dir, amount, entry, mode: AUTO.mode }, 10000)
   if (!r.ok) { alog(`ট্রেড খোলা যায়নি: ${r.error || 'worker_err'}`); return }
-  autoOpen = { tid, step: AUTO.step, amount, dir, symbol: sym, grade, at: Date.now() }
+  autoOpen = { tid, step: AUTO.step, amount, dir, symbol: sym, grade, at: Date.now(), mode: AUTO.mode }
   alog(`${res.direction} ${grade}+ · ফুটপ্রিন্ট ${sp.hit}/${sp.n} ✅ → $${amount} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
-  autoTell(`🤖 <b>ডেমো ট্রেড</b>\n${esc(AUTO.name || sym)} · ${dir === 'call' ? '▲ CALL' : '▼ PUT'} · গ্রেড ${esc(grade)}+ · ফুটপ্রিন্ট ${sp.hit}/${sp.n} ✅\nঅ্যামাউন্ট: $${amount} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
+  autoTell(`🤖 <b>${AUTO.mode === 'real' ? '💰 রিয়েল ট্রেড' : 'ডেমো ট্রেড'}</b>\n${esc(AUTO.name || sym)} · ${dir === 'call' ? '▲ CALL' : '▼ PUT'} · গ্রেড ${esc(grade)}+ · ফুটপ্রিন্ট ${sp.hit}/${sp.n} ✅\nঅ্যামাউন্ট: $${amount} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
 }
 setInterval(() => autoPilot().catch((e) => console.error('autopilot error:', e?.message)), 1000).unref?.()
 
@@ -951,6 +952,7 @@ async function autoApply(b) {
   if (b.base !== undefined) {
     const n = Number(b.base)
     if (!(n >= 1 && n <= 6)) return { err: 'অ্যামাউন্ট ১–৬' }
+    if (AUTO.mode === 'real' && n > 3) return { err: 'রিয়েল মোডে শুরুর অ্যামাউন্ট সর্বোচ্চ $৩ (৫ ধাপে মোট ঝুঁকি $৯৩)' }
     AUTO.base = n; AUTO.step = 0
   }
   if (b.grade !== undefined) { // টগল: A/B/C চাপলে বাছাইয়ে যোগ/বাদ; 'ALL' = তিনটিই
@@ -962,14 +964,29 @@ async function autoApply(b) {
       AUTO.grades = ['A', 'B', 'C'].filter((x) => set.has(x))
     } else return { err: 'গ্রেড A/B/C' }
   }
-  if (b.reset) { AUTO = { ...AUTO_DEF, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades }; autoOpen = null; autoLog.length = 0 }
+  if (b.mode !== undefined) {
+    const nm = b.mode === 'real' ? 'real' : 'demo'
+    if (nm !== AUTO.mode) {
+      if (autoOpen) return { err: 'ট্রেড চলছে — শেষ হলে মোড বদলান' }
+      if (nm === 'real') {
+        if (b.confirmReal !== true) return { err: 'রিয়েল মোডে নিশ্চিতকরণ লাগবে' }
+        if (AUTO.base > 3) AUTO.base = 1
+      }
+      AUTO.mode = nm
+      AUTO.enabled = false // মোড বদলালে অটো বন্ধ — আবার নিজে চালু করতে হবে
+      AUTO = { ...AUTO, step: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0, fails: 0 }
+      autoLog.length = 0
+      alog(nm === 'real' ? '💰 রিয়েল মোড চালু — অটো বন্ধ আছে, নিজে চালু করুন' : '🧪 ডেমো মোড')
+    }
+  }
+  if (b.reset) { AUTO = { ...AUTO_DEF, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades, mode: AUTO.mode }; autoOpen = null; autoLog.length = 0 }
   if (b.enabled === true) {
     if (!AUTO.symbol) return { err: 'আগে মার্কেট বাছুন' }
     if (!workerOn()) return { err: 'OTC ওয়ার্কার চালু নেই' }
     const st = await workerCall('/status', 'GET', null, 8000)
     if (st.status !== 'connected' || st.healthy !== true) return { err: 'Quotex থেকে ডেটা আসছে না — আগে OTC ঠিক করুন' }
     AUTO.enabled = true
-    alog(`চালু · ${AUTO.name || AUTO.symbol} · $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+`)
+    alog(`চালু · ${AUTO.mode === 'real' ? '💰 রিয়েল' : 'ডেমো'} · ${AUTO.name || AUTO.symbol} · $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+`)
   } else if (b.enabled === false) { AUTO.enabled = false; alog('বন্ধ করা হয়েছে') }
   await autoSave()
   return out
@@ -991,13 +1008,14 @@ async function autoTick() {
   if (t.state === 'pending' || t.state === 'open') { if (Date.now() - o.at > 6 * 60000) { autoOpen = null; alog('ফল পাওয়া যায়নি'); await autoTell('⚠️ অটো-ট্রেডের ফল পাওয়া যায়নি, ধাপ আগের মতোই থাকল।') } return }
   autoOpen = null
   AUTO.trades += 1
-  const bal = t.balAfter != null ? `\nডেমো ব্যালেন্স: $${Number(t.balAfter).toFixed(2)}` : ''
+  const bal = t.balAfter != null ? `\n${o.mode === 'real' ? 'রিয়েল' : 'ডেমো'} ব্যালেন্স: $${Number(t.balAfter).toFixed(2)}` : ''
   if (t.state === 'win') {
     AUTO.wins += 1
-    AUTO.net = Math.round((AUTO.net + (t.profit ?? o.amount * 0.85)) * 100) / 100
+    const pr = t.profit > 0 ? Number(t.profit) : null // ব্যালেন্সের পার্থক্য থেকে আসল লাভ; না পেলে আনুমানিক
+    AUTO.net = Math.round((AUTO.net + (pr ?? o.amount * 0.8)) * 100) / 100
     AUTO.step = 0
-    alog(`✅ জিত +$${Number(t.profit ?? 0).toFixed(2)}`)
-    await autoTell(`✅ <b>জিত</b> ${esc(o.symbol)} +$${Number(t.profit ?? 0).toFixed(2)}${bal}\nপরের ট্রেড: $${autoAmount()} (ধাপ ১/${AUTO.maxSteps})`)
+    alog(`✅ জিত ${pr !== null ? '+$' + pr.toFixed(2) : '(লাভ অজানা)'}`)
+    await autoTell(`${o.mode === 'real' ? '💰 ' : ''}✅ <b>জিত</b> ${esc(o.symbol)} ${pr !== null ? '+$' + pr.toFixed(2) : '(লাভের অঙ্ক অজানা)'}${bal}\nপরের ট্রেড: $${autoAmount()} (ধাপ ১/${AUTO.maxSteps})`)
   } else if (t.state === 'loss') {
     AUTO.losses += 1
     AUTO.net = Math.round((AUTO.net - o.amount) * 100) / 100
@@ -1010,7 +1028,7 @@ async function autoTick() {
       await autoTell(`🛑 <b>${AUTO.maxSteps} ধাপ পরপর হার</b> — অটো-ট্রেড নিজে বন্ধ হলো।${bal}`, autoKbLazy())
     } else {
       alog(`❌ হার −$${o.amount}`)
-      await autoTell(`❌ <b>হার</b> ${esc(o.symbol)} −$${o.amount}${bal}\nপরের ট্রেড: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
+      await autoTell(`${o.mode === 'real' ? '💰 ' : ''}❌ <b>হার</b> ${esc(o.symbol)} −$${o.amount}${bal}\nপরের ট্রেড: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
     }
   } else {
     AUTO.trades -= 1
@@ -1036,7 +1054,7 @@ setInterval(() => autoTick().catch((e) => console.error('auto tick error:', e?.m
 const SSID_HELP = '🔑 <b>নতুন SSID দেওয়ার নিয়ম</b>\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) কপি হলে Quotex ট্যাবটা <b>বন্ধ করুন</b> (লগআউট নয়)\n৪) এখানে পাঠান:\n<code>/otcssid টোকেন</code>'
 function autoText() {
   const wr = AUTO.wins + AUTO.losses ? Math.round((AUTO.wins * 100) / (AUTO.wins + AUTO.losses)) : 0
-  return `🤖 <b>অটো-ট্রেড (শুধু ডেমো)</b>: ${AUTO.enabled ? '🟢 চালু' : '🔴 বন্ধ'}\nমার্কেট: ${esc(AUTO.name || AUTO.symbol || '— মিনি অ্যাপ থেকে বাছুন')}\nপরের অ্যামাউন্ট: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps}) · শুরু $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+${autoOpen ? '\n⏳ ট্রেড চলছে: ' + (autoOpen.dir === 'call' ? '▲' : '▼') + ' $' + autoOpen.amount : ''}\nট্রেড ${AUTO.trades} · জিত ${AUTO.wins} · হার ${AUTO.losses} (${wr}%) · ৫-ধাপ ব্যর্থ ${AUTO.busted}\nনেট: ${AUTO.net >= 0 ? '+' : ''}$${AUTO.net}${autoLog.length ? '\nশেষ: ' + esc(autoLog[autoLog.length - 1].msg) : ''}`
+  return `🤖 <b>অটো-ট্রেড</b> · মোড: ${AUTO.mode === 'real' ? '💰 <b>রিয়েল</b>' : '🧪 ডেমো'} · ${AUTO.enabled ? '🟢 চালু' : '🔴 বন্ধ'}\nমার্কেট: ${esc(AUTO.name || AUTO.symbol || '— মিনি অ্যাপ থেকে বাছুন')}\nপরের অ্যামাউন্ট: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps}) · শুরু $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+${autoOpen ? '\n⏳ ট্রেড চলছে: ' + (autoOpen.dir === 'call' ? '▲' : '▼') + ' $' + autoOpen.amount : ''}\nট্রেড ${AUTO.trades} · জিত ${AUTO.wins} · হার ${AUTO.losses} (${wr}%) · ৫-ধাপ ব্যর্থ ${AUTO.busted}\nনেট: ${AUTO.net >= 0 ? '+' : ''}$${AUTO.net}${autoLog.length ? '\nশেষ: ' + esc(autoLog[autoLog.length - 1].msg) : ''}`
 }
 function autoKb() {
   const on = AUTO.enabled
@@ -1044,6 +1062,7 @@ function autoKb() {
     [{ text: on ? '⏹ বন্ধ করুন' : '▶️ চালু করুন', callback_data: on ? 'au:off' : 'au:on' }, { text: '🔄 রিফ্রেশ', callback_data: 'au:st' }],
     [1, 2, 3, 5].map((n) => ({ text: (AUTO.base === n ? '✅ ' : '') + '$' + n, callback_data: 'au:b' + n })),
     [...['A', 'B', 'C'].map((g) => ({ text: (AUTO.grades.includes(g) ? '✅ ' : '⬜ ') + g, callback_data: 'au:g' + g })), { text: 'সব', callback_data: 'au:gALL' }],
+    [{ text: (AUTO.mode === 'demo' ? '✅ ' : '') + '🧪 ডেমো', callback_data: 'au:mdemo' }, { text: (AUTO.mode === 'real' ? '✅ ' : '') + '💰 রিয়েল', callback_data: 'au:mreal' }],
     [{ text: '♻️ হিসাব রিসেট', callback_data: 'au:rs' }, { text: '📡 OTC স্ট্যাটাস', callback_data: 'ot:st' }],
   ] }
 }
@@ -1077,6 +1096,13 @@ async function menuCallback(cb, data) {
     if (k === 'on') r = await autoApply({ enabled: true })
     else if (k === 'off') r = await autoApply({ enabled: false })
     else if (k === 'rs') r = await autoApply({ reset: true })
+    else if (k === 'mdemo') r = await autoApply({ mode: 'demo' })
+    else if (k === 'mreal') {
+      await ack('⚠️ নিশ্চিত করুন')
+      await edit('💰 <b>রিয়েল ব্যালেন্সে অটো-ট্রেড?</b>\nএখানে আসল টাকা ঝুঁকিতে। হারলে টাকা চলে যাবে, মার্টিংগেলে ৫ ধাপ পরপর হারলে শুরুর অঙ্কের ৩১ গুণ পর্যন্ত লোকসান।\nমোড বদলালে অটো বন্ধ থাকবে, নিজে চালু করতে হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।', { inline_keyboard: [[{ text: '✅ হ্যাঁ, রিয়েল', callback_data: 'au:mrealok' }, { text: '❌ না', callback_data: 'au:st' }]] })
+      return
+    }
+    else if (k === 'mrealok') r = await autoApply({ mode: 'real', confirmReal: true })
     else if (/^b\d$/.test(k)) r = await autoApply({ base: Number(k.slice(1)) })
     else if (/^g(A|B|C|ALL)$/.test(k)) r = await autoApply({ grade: k.slice(1) })
     await ack(r.err ? '⚠️ ' + r.err : k === 'on' ? '🟢 চালু' : k === 'off' ? '🔴 বন্ধ' : '✅')
