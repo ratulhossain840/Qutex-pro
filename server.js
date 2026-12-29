@@ -861,7 +861,7 @@ Promise.all([import('./src/signalEngine.js'), import('./src/footprint.js')])
   .catch((e) => console.error('autopilot engine NOT loaded (src/ ফাইল Dockerfile-এ COPY হয়েছে?):', e?.message))
 
 const autoRef = () => db.collection('system').doc('auto_trade')
-const AUTO_DEF = { enabled: false, symbol: '', name: '', base: 1, step: 0, maxSteps: 5, mult: 2, grades: ['A', 'B', 'C'], wins: 0, losses: 0, busted: 0, net: 0, trades: 0 }
+const AUTO_DEF = { enabled: false, symbol: '', name: '', base: 1, step: 0, maxSteps: 5, mult: 2, grades: ['A', 'B', 'C'], fails: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0 }
 let AUTO = { ...AUTO_DEF }
 let autoOpen = null // { tid, step, amount, dir, symbol, grade, at }
 let autoLoaded = false
@@ -1013,9 +1013,21 @@ async function autoTick() {
       await autoTell(`❌ <b>হার</b> ${esc(o.symbol)} −$${o.amount}${bal}\nপরের ট্রেড: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
     }
   } else {
+    AUTO.trades -= 1
+    AUTO.fails = (AUTO.fails || 0) + 1
     alog(`ট্রেড হয়নি: ${t.state}${t.error ? ' ' + t.error : ''}`)
-    await autoTell(`⚠️ ট্রেড হয়নি/ফল অজানা (${esc(t.state)}${t.error ? ': ' + esc(t.error) : ''})। ধাপ বদলায়নি।`)
+    if (AUTO.fails >= 3) {
+      AUTO.enabled = false
+      AUTO.fails = 0
+      alog('পরপর ৩ বার ট্রেড হয়নি — অটো বন্ধ')
+      await autoTell(`🛑 পরপর ৩ বার ট্রেড খোলা যায়নি — অটো-ট্রেড নিজে বন্ধ হলো।\nশেষ কারণ: ${esc(t.state)}${t.error ? ': ' + esc(t.error) : ''}`, autoKbLazy())
+    } else {
+      await autoTell(`⚠️ ট্রেড হয়নি/ফল অজানা (${esc(t.state)}${t.error ? ': ' + esc(t.error) : ''})। ধাপ বদলায়নি।`)
+    }
+    autoSave()
+    return
   }
+  AUTO.fails = 0
   autoSave()
 }
 setInterval(() => autoTick().catch((e) => console.error('auto tick error:', e?.message)), 5000).unref?.()
