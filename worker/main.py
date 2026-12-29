@@ -49,6 +49,7 @@ CREDS = {
     "password": os.getenv("QUOTEX_PASSWORD", "").strip(),
     "ssid": os.getenv("QUOTEX_SSID", "").strip(),
 }
+SCAN = {"on": False, "min": 88.0, "last": 0.0, "ready": 0, "want": 0}  # সব-মার্কেট স্ক্যান (অটো-ট্রেড)
 TRADES = []  # সাম্প্রতিক ডেমো ট্রেড (সর্বোচ্চ ৪০)
 TRADE_MAX_AMOUNT = 100.0
 TRADE_MAX_AMOUNT_REAL = 50.0
@@ -283,6 +284,7 @@ class Engine:
         self.stray = set()  # get_candles নিজে সাবস্ক্রাইব করে — সেগুলো বন্ধ করতে
         self.live_state = {}
         self.pump_task = None
+        self.scan_task = None
         self.s5_off_until = 0.0  # ৫-সেকেন্ড ক্যান্ডেল না পেলে কিছুক্ষণ চেষ্টা বন্ধ (লক আটকানো এড়াতে)
 
     def start(self):
@@ -361,6 +363,9 @@ class Engine:
         pt, self.pump_task = self.pump_task, None
         if pt is not None:
             pt.cancel()
+        sc, self.scan_task = self.scan_task, None
+        if sc is not None:
+            sc.cancel()
         for t in list(self.inflight.values()):
             t.cancel()
         self.inflight.clear()
@@ -420,6 +425,7 @@ class Engine:
             S["probeErr"] = ""
         set_status("connected")
         self.pump_task = asyncio.ensure_future(self._pump(client))
+        self.scan_task = asyncio.ensure_future(self._scanner(client))
         next_probe = time.time() + 5
         while True:
             await asyncio.sleep(5)
@@ -503,7 +509,7 @@ class Engine:
             "bf_state": "pending", "scaled": False,
         }
 
-    async def _touch(self, symbol):
+    async def _touch(self, symbol, backfill=True):
         c = self.client
         if c is None or S["status"] != "connected":
             raise ConnectionError("not connected")
@@ -528,7 +534,10 @@ class Engine:
                     st["born"] = st["rate_t"] = time.time()
                     c.start_candles_stream(symbol, 60)
                     st["ready"] = True
-                    asyncio.ensure_future(self._backfill(symbol, st))
+                    if backfill:
+                        asyncio.ensure_future(self._backfill(symbol, st))
+                    else:
+                        st["bf_state"] = "off"  # স্ক্যান-মোড: ভারী ৫-সেকেন্ড ব্যাকফিল বাদ, লাইভ টিক থেকেই ফুটপ্রিন্ট
                     await asyncio.sleep(0.45)  # প্রথম টিকগুলো আসার সুযোগ — প্রথম উত্তরেই চলমান ক্যান্ডেল থাকে
                     self._drain(c, symbol, st)
         return st
@@ -825,32 +834,127 @@ class Engine:
             out["fp"] = self._fp_build(symbol, st, n)
         return out
 
-    # ── অটো-ট্রেড (শুধু ডেমো/PRACTICE) ───────────────────────────────
+    # ── সব-মার্কেট স্ক্যান ────────────────────────────────────────────────
+    async def _scanner(self, client):
+        """স্ক্যান চালু থাকলে পেআউট ≥ সীমা এমন সব খোলা পেয়ার গরম রাখে (ইতিহাস + লাইভ টিক) — একটা একটা করে।"""
+        fail = {}
+        while self.client is client:
+            await asyncio.sleep(1.5)
+            if not SCAN["on"]:
+                continue
+            if time.time() - SCAN["last"] > 180:  # Node ৩ মিনিট সাড়া না দিলে বন্ধ (ডেড-ম্যান)
+                SCAN["on"] = False
+                continue
+            with _lock:
+                want = [p["symbol"] for p in S["pairs"] if p["open"] and (p.get("payout") or 0) >= SCAN["min"]]
+            now = time.time()
+            ready = 0
+            todo = None
+            for sym in want:
+                st = self.live_state.get(sym)
+                if st is not None and st["ready"]:
+                    st["used"] = now
+                    ready += 1
+                elif todo is None and fail.get(sym, 0) < now:
+                    todo = sym
+            SCAN["ready"], SCAN["want"] = ready, len(want)
+            if todo is not None:
+                try:
+                    await asyncio.wait_for(self._touch(todo, backfill=False), 30)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    fail[todo] = time.time() + 120
+                    log.info("scan warm %s failed: %s: %s", todo, type(e).__name__, e)
+                continue
+            # সব গরম — ৫ মিনিটের বেশি পুরোনো ইতিহাস একটা একটা করে নতুন করে আনা
+            for sym in want:
+                hit = self.cache.get(sym)
+                if sym in self.live_state and hit and now - hit[0] > 300:
+                    try:
+                        await asyncio.wait_for(self._base(sym, fresh=True), 20)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+
+    def _series(self, symbol, st, n):
+        """ইতিহাস + টিক-গড়া মিনিট + চলমান ক্যান্ডেল মিলিয়ে একটানা সিরিজ (শেষটা চলমান)।"""
+        base = self.cache.get(symbol, (0, []))[1]
+        m = {c["time"]: dict(c) for c in base}
+        extra = list(st["ohlc"].values())
+        if st["cur"] is not None:
+            extra.append(st["cur"])
+        for c in sorted(extra, key=lambda x: x["time"]):
+            b = m.get(c["time"])
+            if b is None:
+                m[c["time"]] = {"time": c["time"], "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"]}
+            else:
+                b["high"] = max(b["high"], c["high"])
+                b["low"] = min(b["low"], c["low"])
+                b["close"] = c["close"]
+        return [m[t] for t in sorted(m)][-n:]
+
+    async def _scan_snap(self, n, fpn):
+        out = []
+        now = time.time()
+        with _lock:
+            meta = {p["symbol"]: p for p in S["pairs"]}
+        for sym, st in list(self.live_state.items()):
+            if not st["ready"] or sym not in meta:
+                continue
+            pr = meta[sym]
+            if not pr["open"]:
+                continue
+            age = round(now - st["lastTick"], 1) if st["lastTick"] else None
+            out.append({
+                "symbol": sym, "name": pr["name"], "payout": pr.get("payout"), "otc": pr["otc"], "age": age,
+                "candles": self._series(sym, st, n),
+                "fp": self._fp_build(sym, st, fpn),
+            })
+        return out
+
+    # ── অটো-ট্রেড ─────────────────────────────────────────────────────
     async def _trade(self, rec):
         try:
-            wait = rec["entry"] - time.time()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            if time.time() - rec["entry"] > 8:
-                rec["state"], rec["error"] = "skipped", "late"
-                return
             c = self.client
+            # ── এন্ট্রির ~৬ সেকেন্ড আগে প্রস্তুতি (ব্যালেন্স, অ্যাসেট-নাম) — যাতে এন্ট্রির মুহূর্তে শুধু buy বাকি থাকে ──
+            pre = rec["entry"] - 6 - time.time()
+            if pre > 0:
+                await asyncio.sleep(pre)
             if c is None or S["status"] != "connected":
                 rec["state"], rec["error"] = "skipped", "not_connected"
                 return
             c.set_account_mode("REAL" if rec.get("mode") == "real" else "PRACTICE")
             patch_profile(c)
             try:
-                rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 8))
+                rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 4))
             except Exception:  # noqa: BLE001
                 rec["balBefore"] = None
             buy_asset = rec["symbol"]
             try:  # লাইব্রেরির নিজস্ব অ্যাসেট-নাম/কোড ম্যাপিং ঠিক করে নেওয়া (ডকে এভাবেই বলা আছে)
-                ra = await asyncio.wait_for(c.get_available_asset(rec["symbol"], force_open=False), 10)
+                ra = await asyncio.wait_for(c.get_available_asset(rec["symbol"], force_open=False), 4)
                 if ra and ra[0]:
                     buy_asset = ra[0]
             except Exception as e:  # noqa: BLE001
                 log.info("get_available_asset %s: %s: %s", rec["symbol"], type(e).__name__, e)
+            wait = rec["entry"] - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if time.time() - rec["entry"] > 5:
+                rec["state"], rec["error"] = "skipped", "late"
+                return
+            with _lock:
+                pr = next((p for p in S["pairs"] if p["symbol"] == rec["symbol"]), None)
+            pay = (pr or {}).get("payout")
+            rec["payout"] = pay
+            if rec.get("minPayout") and pay is not None and pay < rec["minPayout"]:
+                rec["state"], rec["error"] = "skipped", f"payout_low {pay}%"
+                return
+            if pr is not None and not pr["open"]:
+                rec["state"], rec["error"] = "skipped", "market_closed"
+                return
             try:
                 ok, info = await asyncio.wait_for(c.buy(rec["amount"], buy_asset, rec["dir"], rec["secs"]), 20)
             except TypeError:
@@ -863,6 +967,13 @@ class Engine:
                 return
             oid = info.get("id") if isinstance(info, dict) else None
             rec["state"], rec["oid"] = "open", str(oid) if oid else ""
+            rec["openedAt"] = time.time()
+            if rec["balBefore"] is not None:  # বাই-এর পর ব্যালেন্স (স্টেক কাটা) — লাভ বের করার দ্বিতীয় উপায়
+                await asyncio.sleep(1.2)
+                try:
+                    rec["balOpen"] = float(await asyncio.wait_for(c.get_balance(), 3))
+                except Exception:  # noqa: BLE001
+                    rec["balOpen"] = None
             if not oid:
                 rec["state"], rec["error"] = "unknown", "no_order_id"
                 return
@@ -901,10 +1012,18 @@ class Engine:
             rec["balAfter"] = got
             rec["state"] = "win" if win else "loss"
             # লাভ = ব্যালেন্সের পার্থক্য (সবচেয়ে নির্ভরযোগ্য); না পেলে লাইব্রেরির মান (শূন্য হলে অজানা)
+            bo = rec.get("balOpen")
             if bb is not None and got is not None and ((got > bb) if win else (got < bb)):
                 rec["profit"] = round(got - bb, 2)
+            elif bo is not None and got is not None and win and got > bo:
+                rec["profit"] = round(got - bo - rec["amount"], 2)  # (জমা − স্টেক-কাটা-ব্যালেন্স) − স্টেক
+            elif profit:
+                rec["profit"] = profit
+            elif win and rec.get("payout"):
+                rec["profit"] = round(rec["amount"] * float(rec["payout"]) / 100.0, 2)
+                rec["profitEst"] = True  # অনুমান (পেআউট × স্টেক)
             else:
-                rec["profit"] = profit if profit else None
+                rec["profit"] = None
         except asyncio.CancelledError:
             rec["state"], rec["error"] = "unknown", "cancelled"
             raise
@@ -926,13 +1045,13 @@ class Engine:
             except Exception:  # noqa: BLE001
                 pass
 
-    def start_trade(self, tid, symbol, direction, amount, entry, mode="demo"):
+    def start_trade(self, tid, symbol, direction, amount, entry, mode="demo", min_payout=0):
         with _lock:
             if any(t["state"] in ("pending", "open") for t in TRADES):
                 return {"ok": False, "error": "busy"}
             rec = {"tid": tid, "symbol": symbol, "dir": direction, "amount": amount, "secs": 60,
                    "entry": entry, "state": "pending", "error": "", "oid": "", "profit": None,
-                   "balBefore": None, "balAfter": None, "at": time.time(), "mode": mode}
+                   "balBefore": None, "balAfter": None, "at": time.time(), "mode": mode, "minPayout": min_payout, "payout": None}
             TRADES.append(rec)
             del TRADES[:-40]
         asyncio.run_coroutine_threadsafe(self._trade(rec), self.loop)
@@ -974,6 +1093,7 @@ def status_payload():
             "probeErr": S["probeErr"],
             "healthy": S["status"] == "connected" and S["probeFails"] < 2
                        and (S["probeOkAt"] > 0 and time.time() - S["probeOkAt"] < 150),
+            "scan": {"on": SCAN["on"], "ready": SCAN["ready"], "want": SCAN["want"], "min": SCAN["min"]},
             "uptime": int(time.time() - STARTED),
         }
 
@@ -1072,6 +1192,18 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": "otc_error", "message": type(e).__name__})
             out.update({"ok": True, "now": time.time()})
             return self._send(200, out)
+        if u.path == "/scan":
+            if S["status"] != "connected":
+                return self._send(200, {"ok": False, "error": "otc_down", "status": S["status"]})
+            try:
+                n = max(40, min(300, int((q.get("n") or ["150"])[0])))
+                fpn = max(4, min(20, int((q.get("fp") or ["12"])[0])))
+                fut = asyncio.run_coroutine_threadsafe(ENGINE._scan_snap(n, fpn), ENGINE.loop)
+                items = fut.result(timeout=15)
+            except Exception as e:  # noqa: BLE001
+                log.warning("scan failed: %s: %s", type(e).__name__, e)
+                return self._send(200, {"ok": False, "error": "scan_error", "message": type(e).__name__})
+            return self._send(200, {"ok": True, "now": time.time(), "ready": SCAN["ready"], "want": SCAN["want"], "items": items})
         if u.path == "/trades":
             with _lock:
                 return self._send(200, {"ok": True, "trades": [dict(t) for t in TRADES[-15:]]})
@@ -1149,11 +1281,23 @@ class H(BaseHTTPRequestHandler):
             if not (1 <= amount <= (TRADE_MAX_AMOUNT_REAL if mode == "real" else TRADE_MAX_AMOUNT)):
                 return self._send(200, {"ok": False, "error": "bad_amount"})
             now = time.time()
-            if not (now - 5 <= entry <= now + 90):
+            if not (now - 5 <= entry <= now + 120):
                 return self._send(200, {"ok": False, "error": "bad_entry"})
             if S["status"] != "connected":
                 return self._send(200, {"ok": False, "error": "not_connected"})
-            return self._send(200, ENGINE.start_trade(tid, sym, d, amount, entry, mode))
+            try:
+                mp = float(b.get("minPayout", 0) or 0)
+            except (TypeError, ValueError):
+                mp = 0.0
+            return self._send(200, ENGINE.start_trade(tid, sym, d, amount, entry, mode, mp))
+        if u.path == "/scan_cfg":
+            SCAN["on"] = bool(b.get("on"))
+            try:
+                SCAN["min"] = max(50.0, min(99.0, float(b.get("min", SCAN["min"]))))
+            except (TypeError, ValueError):
+                pass
+            SCAN["last"] = time.time()
+            return self._send(200, {"ok": True, "on": SCAN["on"], "min": SCAN["min"], "ready": SCAN["ready"], "want": SCAN["want"]})
         if u.path == "/reconnect":
             RECONNECT.set()
             return self._send(200, {"ok": True})
