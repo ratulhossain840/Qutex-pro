@@ -888,15 +888,27 @@ export default function App() {
       {/* ── অটো-ট্রেড (শুধু অ্যাডমিন · ডেমো) ── */}
       {me?.isAdmin && (
         <div style={{ padding: '10px 12px 0' }}>
-          <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${auto?.enabled ? C.green : C.border}` }}>
+          <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${auto?.mode === 'real' ? C.red : auto?.enabled ? C.green : C.border}` }}>
             <Btn onClick={() => setAutoOpenP((v) => !v)} style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'transparent', color: C.text, fontWeight: 800, fontSize: 12.5, padding: '2px 0' }}>
-              <span>🤖 অটো-ট্রেড (ডেমো · শুধু অ্যাডমিন){auto?.enabled ? ' · 🟢 চালু' : ''}</span><span style={{ color: C.muted }}>{autoOpenP ? '▲' : '▼'}</span>
+              <span>🤖 অটো-ট্রেড ({auto?.mode === 'real' ? '💰 রিয়েল' : 'ডেমো'} · শুধু অ্যাডমিন){auto?.enabled ? ' · 🟢 চালু' : ''}</span><span style={{ color: C.muted }}>{autoOpenP ? '▲' : '▼'}</span>
             </Btn>
             {autoOpenP && (
               <div style={{ marginTop: 8, fontSize: 11.5, color: C.text }}>
                 {!auto && <div style={{ color: C.muted, textAlign: 'center', padding: 8 }}>⏳</div>}
                 {auto && (
                   <>
+                    <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                      <Btn disabled={autoBusy} onClick={() => auto.mode !== 'demo' && autoSet({ mode: 'demo' })} style={{ flex: 1, padding: 10, borderRadius: 8, fontWeight: 800, fontSize: 12, background: auto.mode === 'demo' ? C.blue : C.panel, color: auto.mode === 'demo' ? '#000' : C.muted, border: `1px solid ${C.border}` }}>🧪 ডেমো</Btn>
+                      <Btn
+                        disabled={autoBusy}
+                        onClick={() => {
+                          if (auto.mode === 'real') return
+                          if (window.confirm('⚠️ রিয়েল ব্যালেন্সে অটো-ট্রেড?\n\nআসল টাকা ঝুঁকিতে। হারলে টাকা চলে যাবে; ৫ ধাপ পরপর হারলে শুরুর অঙ্কের ৩১ গুণ পর্যন্ত লোকসান।\nমোড বদলালে অটো বন্ধ থাকবে, আপনাকে নিজে চালু করতে হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।')) autoSet({ mode: 'real', confirmReal: true })
+                        }}
+                        style={{ flex: 1, padding: 10, borderRadius: 8, fontWeight: 800, fontSize: 12, background: auto.mode === 'real' ? C.red : C.panel, color: auto.mode === 'real' ? '#000' : C.muted, border: `1px solid ${C.border}` }}
+                      >💰 রিয়েল</Btn>
+                    </div>
+                    {auto.mode === 'real' && <div style={{ color: C.red, marginBottom: 6, fontWeight: 700 }}>⚠️ রিয়েল মোড: আসল টাকায় ট্রেড হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।</div>}
                     <div style={{ color: C.muted, marginBottom: 6 }}>
                       মার্কেট (যেকোনো সময় বদলানো যায়, চালু থাকলেও):
                       <select
@@ -925,7 +937,7 @@ export default function App() {
                     {autoErr && <div style={{ color: C.red, marginTop: 6 }}>⚠️ {autoErr}</div>}
                     <div style={{ display: 'flex', gap: 6, marginTop: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                       <span style={{ color: C.muted }}>শুরু:</span>
-                      {[1, 2, 3, 5].map((n) => (
+                      {[1, 2, 3, 5].filter((n) => auto.mode !== 'real' || n <= 3).map((n) => (
                         <Btn key={n} disabled={autoBusy} onClick={() => autoSet({ base: n })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: auto.base === n ? C.blue : C.panel, color: auto.base === n ? '#000' : C.text, border: `1px solid ${C.border}` }}>${n}</Btn>
                       ))}
                       <span style={{ color: C.muted, marginLeft: 6 }}>গ্রেড:</span>
@@ -952,7 +964,7 @@ export default function App() {
                     <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
                       <Btn disabled={autoBusy} onClick={() => autoSet({ reset: true })} style={{ padding: '6px 11px', borderRadius: 6, background: C.panel, color: C.muted, fontSize: 11, border: `1px solid ${C.border}` }}>♻️ হিসাব রিসেট</Btn>
                     </div>
-                    <div style={{ marginTop: 6, color: C.muted, fontSize: 10 }}>অ্যাপ বন্ধ থাকলেও সার্ভার নিজে চালায়। বন্ধ করলে নতুন ট্রেড খোলা বন্ধ (চলমান ট্রেডের ফল আসবে)। শুধু ডেমো অ্যাকাউন্ট।</div>
+                    <div style={{ marginTop: 6, color: C.muted, fontSize: 10 }}>অ্যাপ বন্ধ থাকলেও সার্ভার নিজে চালায়। বন্ধ করলে নতুন ট্রেড খোলা বন্ধ (চলমান ট্রেডের ফল আসবে)। সার্ভার রিস্টার্ট হলে ডেমো মোডে ফিরে যায়, অটো বন্ধ থাকে।</div>
                   </>
                 )}
               </div>
