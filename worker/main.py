@@ -49,6 +49,18 @@ CREDS = {
     "password": os.getenv("QUOTEX_PASSWORD", "").strip(),
     "ssid": os.getenv("QUOTEX_SSID", "").strip(),
 }
+# অটো-ট্রেড/স্ক্যানে শুধু এই ৪১টি মার্কেট (Quotex কারেন্সি তালিকা: ২০ রিয়েল + ২১ OTC)
+WL_REAL = "EURUSD AUDJPY EURJPY EURAUD EURGBP GBPUSD AUDUSD GBPJPY USDCAD USDJPY CADJPY EURCAD GBPAUD GBPCAD USDCHF AUDCAD AUDCHF CHFJPY EURCHF GBPCHF".split()
+WL_OTC = "GBPNZD NZDUSD AUDNZD USDNGN USDIDR USDPKR USDBDT NZDCAD NZDJPY USDBRL CADCHF EURNZD NZDCHF USDARS USDCOP USDDZD USDEGP USDINR USDMXN USDPHP USDZAR".split()
+WL = {k for k in WL_REAL} | {k + "_OTC" for k in WL_OTC}
+
+
+def wl_ok(pr):
+    sym = re.sub(r"_otc$", "", str(pr.get("symbol", "")), flags=re.I)
+    key = re.sub(r"[^A-Za-z]", "", sym).upper() + ("_OTC" if pr.get("otc") else "")
+    return key in WL
+
+
 SCAN = {"on": False, "min": 88.0, "last": 0.0, "ready": 0, "want": 0}  # সব-মার্কেট স্ক্যান (অটো-ট্রেড)
 TRADES = []  # সাম্প্রতিক ডেমো ট্রেড (সর্বোচ্চ ৪০)
 TRADE_MAX_AMOUNT = 100.0
@@ -56,6 +68,7 @@ TRADE_MAX_AMOUNT_REAL = 50.0
 PIN_EVENT = threading.Event()
 PIN_BOX = {"code": ""}
 RECONNECT = threading.Event()
+DISC = {"on": False}  # অ্যাডমিন 'ডিসকানেক্ট' চাপলে true — নতুন SSID না আসা পর্যন্ত কোনো লগইন চেষ্টা নয়
 SESSION_READY = threading.Event()  # Node সার্ভার সংরক্ষিত সেশন ফেরত দিলে (বা ৬০ সেকেন্ড পরে) সেট হয়
 SESSION_FILE = os.path.join(os.getcwd(), "session.json")  # pyquotex এখানেই সেশন (টোকেন+কুকি) রাখে
 
@@ -301,6 +314,11 @@ class Engine:
         # শুরুতে একবার: আগের সেশন ফেরত আসার জন্য অপেক্ষা (না এলে ৬০ সেকেন্ড পর সরাসরি লগইন)
         await asyncio.get_running_loop().run_in_executor(None, SESSION_READY.wait, 60)
         while True:
+            if DISC["on"] and not CREDS["ssid"]:
+                set_status("no_credentials", "ডিসকানেক্ট করা — নতুন SSID দিন (/otcssid টোকেন)")
+                RECONNECT.wait(timeout=30)
+                RECONNECT.clear()
+                continue
             if not CREDS["email"] or not (CREDS["password"] or CREDS["ssid"]):
                 set_status("no_credentials", "QUOTEX_EMAIL/PASSWORD নেই")
                 RECONNECT.wait(timeout=30)
@@ -846,7 +864,7 @@ class Engine:
                 SCAN["on"] = False
                 continue
             with _lock:
-                want = [p["symbol"] for p in S["pairs"] if p["open"] and (p.get("payout") or 0) >= SCAN["min"]]
+                want = [p["symbol"] for p in S["pairs"] if p["open"] and wl_ok(p) and (p.get("payout") or 0) >= SCAN["min"]]
             now = time.time()
             ready = 0
             todo = None
@@ -905,7 +923,7 @@ class Engine:
             if not st["ready"] or sym not in meta:
                 continue
             pr = meta[sym]
-            if not pr["open"]:
+            if not pr["open"] or not wl_ok(pr):
                 continue
             age = round(now - st["lastTick"], 1) if st["lastTick"] else None
             out.append({
@@ -1009,21 +1027,40 @@ class Engine:
                         break
                     last = v
                 await asyncio.sleep(1.5)
-            rec["balAfter"] = got
             rec["state"] = "win" if win else "loss"
-            # লাভ = ব্যালেন্সের পার্থক্য (সবচেয়ে নির্ভরযোগ্য); না পেলে লাইব্রেরির মান (শূন্য হলে অজানা)
+            amt = float(rec["amount"])
             bo = rec.get("balOpen")
-            if bb is not None and got is not None and ((got > bb) if win else (got < bb)):
-                rec["profit"] = round(got - bb, 2)
-            elif bo is not None and got is not None and win and got > bo:
-                rec["profit"] = round(got - bo - rec["amount"], 2)  # (জমা − স্টেক-কাটা-ব্যালেন্স) − স্টেক
-            elif profit:
-                rec["profit"] = profit
-            elif win and rec.get("payout"):
-                rec["profit"] = round(rec["amount"] * float(rec["payout"]) / 100.0, 2)
-                rec["profitEst"] = True  # অনুমান (পেআউট × স্টেক)
+            pay_est = round(amt * float(rec["payout"]) / 100.0, 2) if rec.get("payout") else None
+            if not win:
+                # হার: স্টেক কাটা যায় ঠিক ট্রেড খোলার সময় — লোকসান = স্টেক (নিশ্চিত), ব্যালেন্স = আগের − স্টেক
+                rec["profit"] = -round(amt, 2)
+                if bb is not None:
+                    rec["balAfter"] = round(bb - amt, 2)
+                    rec["balEst"] = not (got is not None and abs(got - (bb - amt)) < 0.02)
+                else:
+                    rec["balAfter"], rec["balEst"] = got, True
             else:
-                rec["profit"] = None
+                # জিত: ১) ব্যালেন্সের পার্থক্য (প্রকৃত) ২) বাই-পরের ব্যালেন্স থেকে ৩) লাইব্রেরির লাভ ৪) পেআউট অনুমান
+                if bb is not None and got is not None and got > bb + 0.005:
+                    rec["profit"], rec["balAfter"] = round(got - bb, 2), got
+                elif bo is not None and got is not None and got > bo + 0.005:
+                    rec["profit"] = round(got - bo - amt, 2)
+                    rec["balAfter"] = got
+                elif profit and profit > 0:
+                    rec["profit"] = round(profit, 2)
+                    rec["balAfter"] = round(bb + rec["profit"], 2) if bb is not None else got
+                    rec["balEst"] = True
+                elif pay_est is not None:
+                    rec["profit"], rec["profitEst"] = pay_est, True
+                    rec["balAfter"] = round(bb + pay_est, 2) if bb is not None else got
+                    rec["balEst"] = True
+                else:
+                    rec["profit"], rec["balAfter"] = None, got
+                # প্রাপ্ত লাভ অসম্ভব (শূন্য/স্টেকের চেয়ে বড়) হলে অনুমানে নামা
+                if rec["profit"] is not None and not (0 < rec["profit"] <= amt * 1.05) and pay_est is not None:
+                    rec["profit"], rec["profitEst"] = pay_est, True
+                    rec["balAfter"] = round(bb + pay_est, 2) if bb is not None else got
+                    rec["balEst"] = True
         except asyncio.CancelledError:
             rec["state"], rec["error"] = "unknown", "cancelled"
             raise
@@ -1263,6 +1300,7 @@ class H(BaseHTTPRequestHandler):
             if len(ssid) < 20 or not CREDS["email"]:
                 return self._send(200, {"ok": False, "error": "bad_ssid"})
             CREDS["ssid"] = ssid
+            DISC["on"] = False
             RECONNECT.set()
             return self._send(200, {"ok": True})
         if u.path == "/trade":
@@ -1274,11 +1312,12 @@ class H(BaseHTTPRequestHandler):
                 entry = float(b.get("entry", 0))
             except (TypeError, ValueError):
                 return self._send(200, {"ok": False, "error": "bad_args"})
-            known = {p["symbol"] for p in S["pairs"] if p["open"]}
+            known = {p["symbol"] for p in S["pairs"] if p["open"] and wl_ok(p)}
             if not tid or sym not in known or d not in ("call", "put"):
                 return self._send(200, {"ok": False, "error": "bad_args"})
             mode = "real" if str(b.get("mode", "demo")).lower() == "real" else "demo"
-            if not (1 <= amount <= (TRADE_MAX_AMOUNT_REAL if mode == "real" else TRADE_MAX_AMOUNT)):
+            k = 130.0 if str(b.get("cur", "USD")).upper() == "BDT" else 1.0  # অ্যাকাউন্টের মুদ্রা BDT হলে অঙ্ক টাকায় (সীমাও সেই অনুপাতে)
+            if not (0.5 * k <= amount <= (TRADE_MAX_AMOUNT_REAL if mode == "real" else TRADE_MAX_AMOUNT) * k):
                 return self._send(200, {"ok": False, "error": "bad_amount"})
             now = time.time()
             if not (now - 5 <= entry <= now + 120):
@@ -1298,6 +1337,17 @@ class H(BaseHTTPRequestHandler):
                 pass
             SCAN["last"] = time.time()
             return self._send(200, {"ok": True, "on": SCAN["on"], "min": SCAN["min"], "ready": SCAN["ready"], "want": SCAN["want"]})
+        if u.path == "/disconnect":
+            # পুরোনো SSID/সেশন মুছে সংযোগ কাটা; নতুন SSID না আসা পর্যন্ত চুপ
+            CREDS["ssid"] = ""
+            DISC["on"] = True
+            try:
+                if os.path.exists(SESSION_FILE):
+                    os.remove(SESSION_FILE)
+            except Exception:  # noqa: BLE001
+                pass
+            RECONNECT.set()
+            return self._send(200, {"ok": True})
         if u.path == "/reconnect":
             RECONNECT.set()
             return self._send(200, {"ok": True})
