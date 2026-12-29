@@ -232,6 +232,33 @@ def parse_instruments(instruments):
     return pairs
 
 
+def patch_profile(c):
+    """SSID-মোডে লাইব্রেরির get_profile (HTTP পেজ-স্ক্র্যাপ) Cloudflare-এ ব্যর্থ হয়ে None পায় → buy ভেঙে যায়।
+    ব্যর্থ হলে ফাঁকা প্রোফাইল ফেরত দিই; ট্রেডের জন্য আসল ডেটা (WebSocket) আলাদা।"""
+    from types import SimpleNamespace
+
+    def wrap(owner, name):
+        orig = getattr(owner, name, None)
+        if orig is None or getattr(orig, "_safe", False):
+            return
+
+        async def safe(*a, **k):
+            try:
+                r = await orig(*a, **k)
+                if r is not None:
+                    return r
+            except Exception as e:  # noqa: BLE001
+                log.info("get_profile failed (%s: %s) — ফাঁকা প্রোফাইল দিলাম", type(e).__name__, e)
+            return SimpleNamespace(nick_name="", demo_balance=0.0, live_balance=0.0, profile_id=0,
+                                   avatar="", country_name="", country=0, offset=0, currency_symbol="$")
+        safe._safe = True
+        setattr(owner, name, safe)
+    api = getattr(c, "api", None)
+    if api is not None:
+        wrap(api, "get_profile")
+    wrap(c, "get_profile")
+
+
 class ReconnectRequested(Exception):
     pass
 
@@ -811,6 +838,7 @@ class Engine:
                 rec["state"], rec["error"] = "skipped", "not_connected"
                 return
             c.set_account_mode("PRACTICE")  # সবসময় ডেমো — রিয়েল কখনো নয়
+            patch_profile(c)
             try:
                 rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 8))
             except Exception:  # noqa: BLE001
