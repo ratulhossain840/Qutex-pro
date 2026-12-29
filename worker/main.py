@@ -9,6 +9,7 @@
 #      QUOTEX_HOST (ডিফল্ট qxbroker.com), WORKER_PORT (ডিফল্ট 8001)
 
 import asyncio
+import traceback
 import builtins
 import hmac
 import json
@@ -814,7 +815,20 @@ class Engine:
                 rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 8))
             except Exception:  # noqa: BLE001
                 rec["balBefore"] = None
-            ok, info = await asyncio.wait_for(c.buy(rec["amount"], rec["symbol"], rec["dir"], rec["secs"]), 20)
+            buy_asset = rec["symbol"]
+            try:  # লাইব্রেরির নিজস্ব অ্যাসেট-নাম/কোড ম্যাপিং ঠিক করে নেওয়া (ডকে এভাবেই বলা আছে)
+                ra = await asyncio.wait_for(c.get_available_asset(rec["symbol"], force_open=False), 10)
+                if ra and ra[0]:
+                    buy_asset = ra[0]
+            except Exception as e:  # noqa: BLE001
+                log.info("get_available_asset %s: %s: %s", rec["symbol"], type(e).__name__, e)
+            try:
+                ok, info = await asyncio.wait_for(c.buy(rec["amount"], buy_asset, rec["dir"], rec["secs"]), 20)
+            except TypeError:
+                # লাইব্রেরির ভেতরের ডেটা তখনো আসেনি — ইন্সট্রুমেন্ট নতুন করে এনে একবার আবার
+                await asyncio.wait_for(c.get_instruments(), 10)
+                await asyncio.sleep(1)
+                ok, info = await asyncio.wait_for(c.buy(rec["amount"], buy_asset, rec["dir"], rec["secs"]), 20)
             if not ok:
                 rec["state"], rec["error"] = "failed", ("buy_rejected " + str(info))[:120]
                 return
@@ -850,8 +864,14 @@ class Engine:
         except Exception as e:  # noqa: BLE001
             if rec["state"] in ("pending", "open"):
                 rec["state"] = "failed" if rec["state"] == "pending" else "unknown"
-            rec["error"] = f"{type(e).__name__}: {e}"[:120]
-            log.warning("trade %s failed: %s", rec["tid"], rec["error"])
+            where = ""
+            try:  # কোন ফাইল/লাইনে ভাঙল — অ্যাডমিন মেসেজেই দেখা যাবে
+                fr = traceback.extract_tb(e.__traceback__)[-1]
+                where = f" @{os.path.basename(fr.filename)}:{fr.lineno} {fr.name}"
+            except Exception:  # noqa: BLE001
+                pass
+            rec["error"] = f"{type(e).__name__}: {e}{where}"[:200]
+            log.warning("trade %s failed: %s\n%s", rec["tid"], rec["error"], traceback.format_exc()[-900:])
 
     def start_trade(self, tid, symbol, direction, amount, entry):
         with _lock:
