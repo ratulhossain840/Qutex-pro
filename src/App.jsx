@@ -112,6 +112,7 @@ function FpSum({ label, s, L }) {
   )
 }
 
+// TradingView এমবেডে 'FX:' ফিড এখন অনেক সময় "Invalid symbol" দেয় — বিকল্প ফিড বাটনে বদলানো যায়
 export default function App() {
   // অ্যাপ আবার খুললে/রিফ্রেশ হলে শেষ সিগনাল ও ghost ফিরিয়ে আনা (৩০ মিনিটের মধ্যে, একই পেয়ার)
   const restoredRef = useRef(null)
@@ -834,8 +835,8 @@ export default function App() {
             ? <span style={{ color: C.green, fontWeight: 700 }}>{L('otc.liveChart', { p: String(+(+live.close).toPrecision(7)) })}</span>
             : L('otc.chartNote')}
         </div>
-      ) : (
-        <div style={{ height: '34vh', minHeight: 230, background: '#0d1117', marginTop: 10 }}>
+      ) : /^FX:/.test(market.tv || '') ? null : (
+        <div style={{ height: '34vh', minHeight: 230, background: '#0d1117', marginTop: 10, position: 'relative' }}>
           <iframe
             key={market.td}
             src={`https://s.tradingview.com/widgetembed/?symbol=${market.tv}&interval=1&theme=dark&hide_top_toolbar=1&save_image=0&timezone=${encodeURIComponent(deviceTz)}`}
@@ -903,56 +904,103 @@ export default function App() {
                         disabled={autoBusy}
                         onClick={() => {
                           if (auto.mode === 'real') return
-                          if (window.confirm('⚠️ রিয়েল ব্যালেন্সে অটো-ট্রেড?\n\nআসল টাকা ঝুঁকিতে। হারলে টাকা চলে যাবে; ৫ ধাপ পরপর হারলে শুরুর অঙ্কের ৩১ গুণ পর্যন্ত লোকসান।\nমোড বদলালে অটো বন্ধ থাকবে, আপনাকে নিজে চালু করতে হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।')) autoSet({ mode: 'real', confirmReal: true })
+                          if (window.confirm('⚠️ রিয়েল ব্যালেন্সে অটো-ট্রেড?\n\nআসল টাকা ঝুঁকিতে। হারলে টাকা চলে যাবে; সব ধাপ পরপর হারলে শুরুর অঙ্কের কয়েকগুণ পর্যন্ত লোকসান।\nমোড বদলালে অটো বন্ধ থাকবে, আপনাকে নিজে চালু করতে হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।')) autoSet({ mode: 'real', confirmReal: true })
                         }}
                         style={{ flex: 1, padding: 10, borderRadius: 8, fontWeight: 800, fontSize: 12, background: auto.mode === 'real' ? C.red : C.panel, color: auto.mode === 'real' ? '#000' : C.muted, border: `1px solid ${C.border}` }}
                       >💰 রিয়েল</Btn>
                     </div>
                     {auto.mode === 'real' && <div style={{ color: C.red, marginBottom: 6, fontWeight: 700 }}>⚠️ রিয়েল মোড: আসল টাকায় ট্রেড হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।</div>}
-                    <div style={{ color: C.muted, marginBottom: 6 }}>
-                      মার্কেট (যেকোনো সময় বদলানো যায়, চালু থাকলেও):
-                      <select
-                        value={auto.symbol || ''}
-                        disabled={autoBusy}
-                        onChange={(e) => {
-                          const v = e.target.value
-                          const m = otcMarkets.find((x) => x.td.replace(/^otc:/, '') === v)
-                          if (v) autoSet({ symbol: v, name: m ? m.name : v })
-                        }}
-                        style={{ display: 'block', width: '100%', marginTop: 4, padding: 10, borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 13 }}
-                      >
-                        {!auto.symbol && <option value="">— মার্কেট বাছুন —</option>}
-                        {auto.symbol && !otcMarkets.some((x) => x.td.replace(/^otc:/, '') === auto.symbol) && <option value={auto.symbol}>{auto.name || auto.symbol}</option>}
-                        {otcMarkets.map((x) => <option key={x.td} value={x.td.replace(/^otc:/, '')}>{x.name}</option>)}
-                      </select>
-                      {qxSym && qxSym !== auto.symbol && (
-                        <Btn disabled={autoBusy} onClick={() => autoSet({ symbol: qxSym, name: market.name })} style={{ marginTop: 6, padding: '6px 10px', borderRadius: 6, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>
-                          চার্টে খোলা মার্কেট ({market.name}) বাছুন
-                        </Btn>
+                    <Btn disabled={autoBusy} onClick={() => autoSet({ scanAll: !auto.scanAll })} style={{ width: '100%', padding: 11, borderRadius: 8, fontWeight: 800, fontSize: 12.5, marginBottom: 6, background: auto.scanAll ? C.blue : C.panel, color: auto.scanAll ? '#000' : C.text, border: `1px solid ${C.border}` }}>
+                      {auto.scanAll ? '✅' : '⬜'} 🌐 এনালাইসিস All মার্কেট (রিয়েল + OTC)
+                    </Btn>
+                    {auto.scanAll
+                      ? <div style={{ color: C.muted, marginBottom: 6, fontSize: 10.5 }}>সব খোলা মার্কেট (পেআউট ≥ {auto.minPayout}%) বিশ্লেষণ করে সবচেয়ে শক্ত সিগনালে ১টি ট্রেড নেবে। স্ক্যানার গরম: {auto.scan?.ready ?? 0}/{auto.scan?.want ?? 0} (চালুর ৪–৬ মিনিট পর পূর্ণ ফুটপ্রিন্ট পাবে)।</div>
+                      : (
+                        <div style={{ color: C.muted, marginBottom: 6 }}>
+                          মার্কেট (যেকোনো সময় বদলানো যায়):
+                          <select
+                            value={auto.symbol || ''}
+                            disabled={autoBusy}
+                            onChange={(e) => {
+                              const v = e.target.value
+                              const m = otcMarkets.find((x) => x.td.replace(/^otc:/, '') === v)
+                              if (v) autoSet({ symbol: v, name: m ? m.name : v })
+                            }}
+                            style={{ display: 'block', width: '100%', marginTop: 4, padding: 10, borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 13 }}
+                          >
+                            {!auto.symbol && <option value="">— মার্কেট বাছুন —</option>}
+                            {auto.symbol && !otcMarkets.some((x) => x.td.replace(/^otc:/, '') === auto.symbol) && <option value={auto.symbol}>{auto.name || auto.symbol}</option>}
+                            {otcMarkets.map((x) => <option key={x.td} value={x.td.replace(/^otc:/, '')}>{x.name}</option>)}
+                          </select>
+                          {qxSym && qxSym !== auto.symbol && (
+                            <Btn disabled={autoBusy} onClick={() => autoSet({ symbol: qxSym, name: market.name })} style={{ marginTop: 6, padding: '6px 10px', borderRadius: 6, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>
+                              চার্টে খোলা মার্কেট ({market.name}) বাছুন
+                            </Btn>
+                          )}
+                        </div>
                       )}
-                    </div>
-                    <Btn disabled={autoBusy || (!auto.enabled && !auto.symbol)} onClick={() => autoSet({ enabled: !auto.enabled })} style={{ width: '100%', padding: 13, borderRadius: 8, fontWeight: 800, fontSize: 13, background: auto.enabled ? C.red : C.green, color: '#000', opacity: autoBusy ? 0.6 : 1 }}>
+                    <Btn disabled={autoBusy || (!auto.enabled && !auto.scanAll && !auto.symbol)} onClick={() => autoSet({ enabled: !auto.enabled })} style={{ width: '100%', padding: 13, borderRadius: 8, fontWeight: 800, fontSize: 13, background: auto.enabled ? C.red : C.green, color: '#000', opacity: autoBusy ? 0.6 : 1 }}>
                       {auto.enabled ? '⏹ অটো-ট্রেড বন্ধ করুন' : '▶️ অটো-ট্রেড চালু করুন'}
                     </Btn>
                     {autoErr && <div style={{ color: C.red, marginTop: 6 }}>⚠️ {autoErr}</div>}
-                    <div style={{ display: 'flex', gap: 6, marginTop: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <span style={{ color: C.muted }}>শুরু:</span>
-                      {[1, 2, 3, 5].filter((n) => auto.mode !== 'real' || n <= 3).map((n) => (
-                        <Btn key={n} disabled={autoBusy} onClick={() => autoSet({ base: n })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: auto.base === n ? C.blue : C.panel, color: auto.base === n ? '#000' : C.text, border: `1px solid ${C.border}` }}>${n}</Btn>
-                      ))}
-                      <span style={{ color: C.muted, marginLeft: 6 }}>গ্রেড:</span>
-                      {['A', 'B', 'C'].map((g) => {
-                        const on = (auto.grades || []).includes(g)
-                        return (
-                          <Btn key={g} disabled={autoBusy} onClick={() => autoSet({ grade: g })} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: on ? C.blue : C.panel, color: on ? '#000' : C.muted, border: `1px solid ${C.border}` }}>{on ? '✓ ' : ''}{g}</Btn>
-                        )
-                      })}
-                      <Btn disabled={autoBusy} onClick={() => autoSet({ grade: 'ALL' })} style={{ padding: '6px 11px', borderRadius: 6, fontSize: 11.5, background: C.panel, color: C.text, border: `1px solid ${C.border}` }}>সব</Btn>
-                    </div>
+                    {(() => {
+                      const chip = (on, onClick, label, k) => (
+                        <Btn key={k} disabled={autoBusy} onClick={onClick} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: on ? C.blue : C.panel, color: on ? '#000' : C.text, border: `1px solid ${C.border}` }}>{label}</Btn>
+                      )
+                      const bdt = auto.cur === 'BDT'
+                      const chips = bdt ? [100, 150, 250, 400] : [1, 2, 3, 4, 5]
+                      const row = { display: 'flex', gap: 6, marginTop: 8, alignItems: 'center', flexWrap: 'wrap' }
+                      return (
+                        <>
+                          <div style={row}>
+                            <span style={{ color: C.muted }}>মুদ্রা:</span>
+                            {chip(!bdt, () => autoSet({ cur: 'USD' }), '$ USD', 'u')}
+                            {chip(bdt, () => autoSet({ cur: 'BDT' }), '৳ BDT', 'b')}
+                            <span style={{ color: C.muted }}>১$ = ৳</span>
+                            <input
+                              type="number" inputMode="decimal" defaultValue={auto.rate} key={'r' + auto.rate}
+                              onBlur={(e) => { const n = Number(e.target.value); if (n && n !== auto.rate) autoSet({ rate: n }) }}
+                              style={{ width: 62, padding: 6, borderRadius: 6, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 12 }}
+                            />
+                          </div>
+                          {!auto.plan && (
+                            <div style={row}>
+                              <span style={{ color: C.muted }}>শুরু:</span>
+                              {chips.filter((n) => auto.mode !== 'real' || (bdt ? n / auto.rate <= 3 : n <= 3)).map((n) => chip(auto.base === n, () => autoSet({ base: n }), (bdt ? '৳' : '$') + n, n))}
+                            </div>
+                          )}
+                          <div style={row}>
+                            <span style={{ color: C.muted }}>মার্টিংগেল ধাপ:</span>
+                            {[2, 3, 4, 5].map((n) => chip(auto.maxSteps === n, () => autoSet({ steps: n }), n, 's' + n))}
+                          </div>
+                          <div style={row}>
+                            <span style={{ color: C.muted }}>গ্রেড:</span>
+                            {['A', 'B', 'C'].map((g) => { const on = (auto.grades || []).includes(g); return chip(on, () => autoSet({ grade: g }), (on ? '✓ ' : '') + g, g) })}
+                            {chip(false, () => autoSet({ grade: 'ALL' }), 'সব', 'all')}
+                          </div>
+                          <div style={row}>
+                            <span style={{ color: C.muted }}>ন্যূনতম পেআউট:</span>
+                            {[80, 85, 88, 90, 92].map((n) => chip(auto.minPayout === n, () => autoSet({ minPayout: n }), n + '%', 'p' + n))}
+                          </div>
+                          <div style={row}>
+                            <span style={{ color: C.muted }}>📈 কম্পাউন্ডিং (রুলস ট্যাব):</span>
+                            {chip(!!auto.plan, () => autoSet({ plan: true }), 'ON', 'pon')}
+                            {chip(!auto.plan, () => autoSet({ plan: false }), 'OFF', 'poff')}
+                          </div>
+                          {auto.plan && auto.vb && (
+                            <div style={{ marginTop: 6, color: C.muted, fontSize: 11 }}>
+                              প্ল্যান ব্যালেন্স: <b style={{ color: C.text }}>৳{Math.round(auto.vb.balance)}</b> · আজ <b style={{ color: auto.vb.profit >= 0 ? C.green : C.red }}>{auto.vb.profit >= 0 ? '+' : ''}৳{Math.round(auto.vb.profit)}</b> / টার্গেট ৳{auto.vb.target}
+                              {auto.vb.locked && <b style={{ color: C.gold }}> · 🔒 আজকের জন্য লক, কাল খুলবে</b>}
+                              <Btn disabled={autoBusy} onClick={() => window.confirm('প্ল্যান ব্যালেন্স ৳১০,০০০ থেকে নতুন শুরু হবে?') && autoSet({ planReset: true })} style={{ marginLeft: 8, padding: '3px 8px', borderRadius: 6, background: C.panel, color: C.muted, fontSize: 10.5, border: `1px solid ${C.border}` }}>♻️</Btn>
+                            </div>
+                          )}
+                        </>
+                      )
+                    })()}
                     <div style={{ marginTop: 8, color: C.muted }}>
-                      পরের ট্রেড: <b style={{ color: C.text }}>${auto.next}</b> (ধাপ {auto.step}/{auto.maxSteps}) · ট্রেড {auto.trades} · <span style={{ color: C.green }}>জিত {auto.wins}</span> · <span style={{ color: C.red }}>হার {auto.losses}</span> · ৫-ধাপ ব্যর্থ {auto.busted}
+                      পরের ট্রেড: <b style={{ color: C.text }}>{auto.cur === 'BDT' || auto.plan ? `৳${auto.nextBdt} ($${auto.nextUsd})` : `$${auto.nextUsd}`}</b>{auto.clamped ? ' (ন্যূনতম $১)' : ''} (ধাপ {auto.step}/{auto.maxSteps}) · ট্রেড {auto.trades} · <span style={{ color: C.green }}>জিত {auto.wins}</span> · <span style={{ color: C.red }}>হার {auto.losses}</span> · ব্যর্থ-চক্র {auto.busted}
                       <br />নেট: <b style={{ color: auto.net >= 0 ? C.green : C.red }}>{auto.net >= 0 ? '+' : ''}${auto.net}</b>
-                      {auto.open && <span style={{ color: C.gold }}> · ⏳ ট্রেড চলছে: {auto.open.dir === 'call' ? '▲' : '▼'} ${auto.open.amount}</span>}
+                      {auto.open && <span style={{ color: C.gold }}> · ⏳ চলছে: {auto.open.symbol} {auto.open.dir === 'call' ? '▲' : '▼'} ${auto.open.usd}</span>}
                     </div>
                     {!auto.engine && <div style={{ color: C.red, marginTop: 6 }}>⚠️ সার্ভারে সিগনাল ইঞ্জিন লোড হয়নি — Dockerfile আপডেট করে আবার ডিপ্লয় করুন।</div>}
                     <div style={{ marginTop: 8, borderTop: `1px solid ${C.border}`, paddingTop: 6, color: C.muted, fontSize: 10.5, lineHeight: 1.6 }}>
