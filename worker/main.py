@@ -51,6 +51,7 @@ CREDS = {
 }
 TRADES = []  # সাম্প্রতিক ডেমো ট্রেড (সর্বোচ্চ ৪০)
 TRADE_MAX_AMOUNT = 100.0
+TRADE_MAX_AMOUNT_REAL = 50.0
 PIN_EVENT = threading.Event()
 PIN_BOX = {"code": ""}
 RECONNECT = threading.Event()
@@ -837,7 +838,7 @@ class Engine:
             if c is None or S["status"] != "connected":
                 rec["state"], rec["error"] = "skipped", "not_connected"
                 return
-            c.set_account_mode("PRACTICE")  # সবসময় ডেমো — রিয়েল কখনো নয়
+            c.set_account_mode("REAL" if rec.get("mode") == "real" else "PRACTICE")
             patch_profile(c)
             try:
                 rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 8))
@@ -880,12 +881,30 @@ class Engine:
             if win is None:
                 rec["state"], rec["error"] = "unknown", "no_result"
                 return
+            # ব্যালেন্স আপডেট হতে একটু দেরি হয় (জিতলে স্টেক+লাভ পরে জমা পড়ে) — স্থির হওয়া পর্যন্ত অপেক্ষা
+            bb = rec["balBefore"]
+            await asyncio.sleep(2)
+            last = None
+            got = None
+            for _ in range(8):
+                try:
+                    v = float(await asyncio.wait_for(c.get_balance(), 8))
+                except Exception:  # noqa: BLE001
+                    v = None
+                if v is not None:
+                    got = v
+                    right_way = bb is None or (v > bb if win else v < bb)
+                    if right_way and last is not None and abs(v - last) < 1e-9:
+                        break
+                    last = v
+                await asyncio.sleep(1.5)
+            rec["balAfter"] = got
             rec["state"] = "win" if win else "loss"
-            rec["profit"] = profit
-            try:
-                rec["balAfter"] = float(await asyncio.wait_for(c.get_balance(), 8))
-            except Exception:  # noqa: BLE001
-                rec["balAfter"] = None
+            # লাভ = ব্যালেন্সের পার্থক্য (সবচেয়ে নির্ভরযোগ্য); না পেলে লাইব্রেরির মান (শূন্য হলে অজানা)
+            if bb is not None and got is not None and ((got > bb) if win else (got < bb)):
+                rec["profit"] = round(got - bb, 2)
+            else:
+                rec["profit"] = profit if profit else None
         except asyncio.CancelledError:
             rec["state"], rec["error"] = "unknown", "cancelled"
             raise
@@ -900,14 +919,20 @@ class Engine:
                 pass
             rec["error"] = f"{type(e).__name__}: {e}{where}"[:200]
             log.warning("trade %s failed: %s\n%s", rec["tid"], rec["error"], traceback.format_exc()[-900:])
+        finally:
+            try:  # ট্রেড শেষ — অ্যাকাউন্ট আবার ডেমোতে ফেরানো (দুর্ঘটনায় রিয়েল থেকে না যায়)
+                if self.client is not None:
+                    self.client.set_account_mode("PRACTICE")
+            except Exception:  # noqa: BLE001
+                pass
 
-    def start_trade(self, tid, symbol, direction, amount, entry):
+    def start_trade(self, tid, symbol, direction, amount, entry, mode="demo"):
         with _lock:
             if any(t["state"] in ("pending", "open") for t in TRADES):
                 return {"ok": False, "error": "busy"}
             rec = {"tid": tid, "symbol": symbol, "dir": direction, "amount": amount, "secs": 60,
                    "entry": entry, "state": "pending", "error": "", "oid": "", "profit": None,
-                   "balBefore": None, "balAfter": None, "at": time.time()}
+                   "balBefore": None, "balAfter": None, "at": time.time(), "mode": mode}
             TRADES.append(rec)
             del TRADES[:-40]
         asyncio.run_coroutine_threadsafe(self._trade(rec), self.loop)
@@ -1120,14 +1145,15 @@ class H(BaseHTTPRequestHandler):
             known = {p["symbol"] for p in S["pairs"] if p["open"]}
             if not tid or sym not in known or d not in ("call", "put"):
                 return self._send(200, {"ok": False, "error": "bad_args"})
-            if not (1 <= amount <= TRADE_MAX_AMOUNT):
+            mode = "real" if str(b.get("mode", "demo")).lower() == "real" else "demo"
+            if not (1 <= amount <= (TRADE_MAX_AMOUNT_REAL if mode == "real" else TRADE_MAX_AMOUNT)):
                 return self._send(200, {"ok": False, "error": "bad_amount"})
             now = time.time()
             if not (now - 5 <= entry <= now + 90):
                 return self._send(200, {"ok": False, "error": "bad_entry"})
             if S["status"] != "connected":
                 return self._send(200, {"ok": False, "error": "not_connected"})
-            return self._send(200, ENGINE.start_trade(tid, sym, d, amount, entry))
+            return self._send(200, ENGINE.start_trade(tid, sym, d, amount, entry, mode))
         if u.path == "/reconnect":
             RECONNECT.set()
             return self._send(200, {"ok": True})
