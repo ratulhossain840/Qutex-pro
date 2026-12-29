@@ -852,109 +852,247 @@ async function otcMonitorTick() {
 }
 
 
-// ══ অটো-ট্রেড অটোপাইলট (শুধু ডেমো/PRACTICE, ৫ ধাপ মার্টিংগেল) ═══════════════════════════
-// অ্যাডমিন মিনি অ্যাপ/বট থেকে মার্কেট বেছে "চালু" করলে সার্ভার নিজেই প্রতি মিনিটে সিগনাল ইঞ্জিন + ফুটপ্রিন্ট চালিয়ে ডেমোতে ট্রেড খোলে।
+// ══ অটো-ট্রেড অটোপাইলট (ডেমো/রিয়েল সুইচ, মার্টিংগেল ২–৫ ধাপ, কম্পাউন্ডিং প্ল্যান, সব-মার্কেট স্ক্যান) ══════════
+// অ্যাডমিন মিনি অ্যাপ/বট থেকে "চালু" করলে সার্ভার নিজেই প্রতি মিনিটে (৫৪–৫৭ সেকেন্ডে) সিগনাল ইঞ্জিন + ফুটপ্রিন্ট চালিয়ে
+// সেরা সিগনালে ১টি ট্রেড খোলে। একটা ট্রেড চলাকালীন নতুন ট্রেড নয়।
 let ENG = null
 let FPM = null
 Promise.all([import('./src/signalEngine.js'), import('./src/footprint.js')])
   .then(([a, b]) => { ENG = a; FPM = b; console.log('autopilot engine loaded') })
   .catch((e) => console.error('autopilot engine NOT loaded (src/ ফাইল Dockerfile-এ COPY হয়েছে?):', e?.message))
 
+const PLAN = { start: 10000, risk: 1, target: 10, stop: 10 } // রুলস ট্যাবের নিয়ম (শুরুর ব্যালেন্স ৳১০,০০০; ট্রেড = দিনের শুরুর ১%; দৈনিক টার্গেট/স্টপ ১০%)
 const autoRef = () => db.collection('system').doc('auto_trade')
-const AUTO_DEF = { enabled: false, mode: 'demo', symbol: '', name: '', base: 1, step: 0, maxSteps: 5, mult: 2, grades: ['A', 'B', 'C'], fails: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0 }
+const AUTO_DEF = {
+  enabled: false, mode: 'demo', scanAll: false, symbol: '', name: '',
+  cur: 'USD', rate: 122, base: 1, step: 0, maxSteps: 5, mult: 2,
+  grades: ['A', 'B', 'C'], minPayout: 88, plan: false, vb: {},
+  fails: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0,
+}
 let AUTO = { ...AUTO_DEF }
-AUTO.mode = 'demo'
-let autoOpen = null // { tid, step, amount, dir, symbol, grade, at }
+let autoOpen = null // { tid, step, usd, bdt, dir, symbol, name, grade, at, mode, plan, payout }
 let autoLoaded = false
 const autoLog = []
-const alog = (msg) => { autoLog.push({ t: Date.now(), msg: String(msg).slice(0, 160) }); if (autoLog.length > 30) autoLog.shift() }
-const autoAmount = () => Math.round(AUTO.base * Math.pow(AUTO.mult, AUTO.step) * 100) / 100
+const alog = (msg) => { autoLog.push({ t: Date.now(), msg: String(msg).slice(0, 200) }); if (autoLog.length > 40) autoLog.shift() }
+const r2 = (n) => Math.round(n * 100) / 100
+const dhakaDay = () => new Date(Date.now() + 6 * 3600e3).toISOString().slice(0, 10)
+
+function vbGet(mode = AUTO.mode) {
+  if (!AUTO.vb) AUTO.vb = {}
+  const today = dhakaDay()
+  let v = AUTO.vb[mode]
+  if (!v) v = AUTO.vb[mode] = { balance: PLAN.start, dayStart: PLAN.start, date: today, lockDate: '', wins: 0, losses: 0 }
+  if (v.date !== today) { v.dayStart = v.balance; v.date = today } // নতুন দিন: দিনের শুরুর ব্যালেন্স = আগের দিনের শেষ (কম্পাউন্ডিং); লক আপনাআপনি খুলে যায়
+  return v
+}
+const planLocked = () => AUTO.plan && vbGet().lockDate === dhakaDay()
+// রিকভারি ল্যাডার (রুলস ট্যাবের হিসাবেরই): প্রতি ধাপে জিতলে আগের সব লস + base×payout লাভ ফেরত আসে
+function planStakeBdt(base, level, pay) {
+  const target = Math.round(base * pay)
+  let cum = 0
+  let trade = base
+  for (let s = 1; s < level; s++) { cum += trade; trade = Math.ceil((cum + target) / pay) }
+  return trade
+}
+// এখনকার ট্রেডের অঙ্ক (Quotex অ্যাকাউন্ট ডলারে — তাই সবসময় $ এ রূপান্তর; ন্যূনতম $১)
+function stakeNow(payoutPct) {
+  const rate = AUTO.rate
+  const pay = payoutPct ? payoutPct / 100 : 0.85
+  let bdt
+  if (AUTO.plan) {
+    const v = vbGet()
+    bdt = planStakeBdt(Math.max(1, Math.round((v.dayStart * PLAN.risk) / 100)), AUTO.step + 1, pay)
+  } else {
+    const nominal = AUTO.base * Math.pow(AUTO.mult, AUTO.step)
+    bdt = AUTO.cur === 'USD' ? nominal * rate : nominal
+  }
+  let usd = r2(bdt / rate)
+  let clamped = false
+  if (usd < 1) { usd = 1; clamped = true }
+  return { usd, bdt: Math.round(usd * rate), clamped }
+}
+const amtText = (usd, bdt) => (AUTO.cur === 'BDT' || AUTO.plan ? `৳${bdt} ($${usd})` : `$${usd}`)
+
 async function autoLoad() {
   if (autoLoaded) return
   autoLoaded = true
   try {
     const d = await autoRef().get()
-    if (d.exists) { const { at, minGrade, ...rest } = d.data(); AUTO = { ...AUTO_DEF, ...rest, enabled: false, mode: 'demo' }; if (rest.mode === 'real') AUTO = { ...AUTO, step: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0, fails: 0 }; if (!Array.isArray(AUTO.grades) || !AUTO.grades.length) AUTO.grades = ['A', 'B', 'C'] } // রিস্টার্টে সবসময় বন্ধ থেকে শুরু
+    if (d.exists) {
+      const { at, minGrade, ...rest } = d.data()
+      AUTO = { ...AUTO_DEF, ...rest, enabled: false, mode: 'demo' } // রিস্টার্টে সবসময় বন্ধ + ডেমো
+      if (!Array.isArray(AUTO.grades) || !AUTO.grades.length) AUTO.grades = ['A', 'B', 'C']
+      if (rest.mode === 'real') AUTO = { ...AUTO, step: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0, fails: 0 }
+    }
   } catch (e) { console.error('auto load error:', e?.message) }
 }
-const autoSave = () => { const { ...d } = AUTO; return autoRef().set({ ...d, at: FieldValue.serverTimestamp() }).catch((e) => console.error('auto save error:', e?.message)) }
+const autoSave = () => autoRef().set({ ...AUTO, at: FieldValue.serverTimestamp() }).catch((e) => console.error('auto save error:', e?.message))
 const autoTell = async (t, extra = {}) => { for (const a of ADMIN_IDS) await sendA(a, t, extra).catch(() => {}) }
 const autoKbLazy = () => ({ reply_markup: autoKb() })
 const gradeRank = { A: 3, B: 2, C: 1 }
-const autoState = () => ({
-  ok: true, enabled: AUTO.enabled, mode: AUTO.mode, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades,
-  next: autoAmount(), step: AUTO.step + 1, maxSteps: AUTO.maxSteps, open: autoOpen ? { dir: autoOpen.dir, amount: autoOpen.amount, symbol: autoOpen.symbol, mode: autoOpen.mode } : null,
-  wins: AUTO.wins, losses: AUTO.losses, busted: AUTO.busted, net: AUTO.net, trades: AUTO.trades, engine: !!ENG,
-  log: autoLog.slice(-10).reverse(),
-})
+let scanInfo = { ready: 0, want: 0 }
+const autoState = () => {
+  const st = stakeNow(null)
+  const v = AUTO.plan ? vbGet() : null
+  return {
+    ok: true, enabled: AUTO.enabled, mode: AUTO.mode, scanAll: AUTO.scanAll, symbol: AUTO.symbol, name: AUTO.name,
+    cur: AUTO.cur, rate: AUTO.rate, base: AUTO.base, grades: AUTO.grades, minPayout: AUTO.minPayout, plan: AUTO.plan,
+    nextUsd: st.usd, nextBdt: st.bdt, clamped: st.clamped, step: AUTO.step + 1, maxSteps: AUTO.maxSteps,
+    open: autoOpen ? { dir: autoOpen.dir, usd: autoOpen.usd, bdt: autoOpen.bdt, symbol: autoOpen.name || autoOpen.symbol, mode: autoOpen.mode } : null,
+    wins: AUTO.wins, losses: AUTO.losses, busted: AUTO.busted, net: AUTO.net, trades: AUTO.trades, engine: !!ENG,
+    vb: v ? { balance: v.balance, dayStart: v.dayStart, profit: r2(v.balance - v.dayStart), target: Math.round((v.dayStart * PLAN.target) / 100), locked: v.lockDate === dhakaDay() } : null,
+    scan: scanInfo,
+    log: autoLog.slice(-12).reverse(),
+  }
+}
 
-// ইঞ্জিনের মতোই: ইতিহাসের শেষ ক্যান্ডেলে লাইভ ক্যান্ডেল মেশানো
+// ইঞ্জিনের মতোই: ইতিহাসের শেষ ক্যান্ডেলে লাইভ ক্যান্ডেল মেশানো (একক-মার্কেট মোড)
 function mergeLiveSrv(arr, c) {
   if (!c || !arr || !arr.length) return arr
   const last = arr[arr.length - 1]
   const lt = ENG.candleTime(last)
-  const mk = (o) => ({ time: c.time, datetime: new Date(c.time * 1000).toISOString().slice(0, 19).replace('T', ' '), ...o })
+  const mk = (o) => ({ time: c.time, ...o })
   if (lt === c.time) return [...arr.slice(0, -1), mk({ open: last.open, high: Math.max(+last.high, c.high), low: Math.min(+last.low, c.low), close: c.close })]
   if (lt === c.time - 60) return [...arr, mk({ open: c.open, high: c.high, low: c.low, close: c.close })]
   return arr
 }
 
+// একটা মার্কেট বিশ্লেষণ → প্রার্থী (বা বাদ পড়ার কারণ)
+function evalItem(it, nowS) {
+  if (it.age == null || it.age > 12) return { skip: 'stale' }
+  if (it.payout == null || it.payout < AUTO.minPayout) return { skip: 'payout' }
+  const candles = it.candles || []
+  const curStart = Math.floor(nowS / 60) * 60
+  const usePre = nowS % 60 >= 50 && candles.length && ENG.candleTime(candles[candles.length - 1]) === curStart
+  const closed = usePre ? candles : ENG.closedCandles(candles)
+  if (closed.length < ENG.MIN_CANDLES) return { skip: 'few' }
+  const lowest = ['C', 'B', 'A'].find((g) => AUTO.grades.includes(g)) || 'C'
+  const res = ENG.runSignalEngine(closed, { minGrade: lowest, raw: usePre })
+  if (!res.direction) return { skip: 'nosig', reason: res.reason }
+  const grade = res.grade || 'C'
+  if (!AUTO.grades.includes(grade)) return { skip: 'grade', dir: res.direction, grade }
+  const fp = it.fp
+  const an = fp?.candles?.length ? FPM.analyzeFootprint({ source: 'ticks', align: true, step: fp.step, candles: fp.candles }, { nowMs: Date.now() }) : null
+  const sp = FPM.fpSupport(an, res.direction)
+  if (!sp.ok) return { skip: 'fp', dir: res.direction, grade, why: sp.why }
+  return { ok: true, it, res, grade, sp, conf: res.confidence || 0 }
+}
+
 let apLastMin = 0
 async function autoPilot() {
-  if (!AUTO.enabled || !AUTO.symbol || !workerOn()) return
+  if (!AUTO.enabled || !workerOn()) return
   const nowS = Date.now() / 1000
   const sec = nowS % 60
   const minStart = Math.floor(nowS / 60) * 60
-  if (sec < 54 || sec >= 58 || apLastMin === minStart) return
+  if (sec < 54 || sec >= 57.5 || apLastMin === minStart) return
   apLastMin = minStart
   if (!ENG || !FPM) { alog('ইঞ্জিন লোড হয়নি — Dockerfile আপডেট করুন'); return }
   if (autoOpen) { alog('আগের ট্রেড চলছে — এই মিনিট বাদ'); return }
-  const sym = AUTO.symbol
-  const [cw, sw] = await Promise.all([
-    workerCall(`/candles?symbol=${encodeURIComponent(sym)}&limit=150&fresh=1`, 'GET', null, 9000),
-    workerCall(`/stream?symbol=${encodeURIComponent(sym)}&fp=1&n=12`, 'GET', null, 9000),
-  ])
-  if (!cw.ok || !cw.candles?.length) { alog(`ক্যান্ডেল আনা যায়নি (${cw.error || 'otc_down'})`); return }
-  let candles = cw.candles
-  if (sw.ok && sw.candle) candles = mergeLiveSrv(candles, sw.candle)
-  const curStart = Math.floor(Date.now() / 60000) * 60
-  const usePre = (Date.now() / 1000) % 60 >= 50 && ENG.candleTime(candles[candles.length - 1]) === curStart
-  const closed = usePre ? candles : ENG.closedCandles(candles)
-  if (closed.length < ENG.MIN_CANDLES) { alog(`ক্যান্ডেল কম (${closed.length})`); return }
-  const lowest = ['C', 'B', 'A'].find((g) => AUTO.grades.includes(g)) || 'C'
-  const res = ENG.runSignalEngine(closed, { minGrade: lowest, raw: usePre })
-  if (!res.direction) { alog(`সিগনাল নেই${res.reason ? ' · ' + res.reason : ''}`); return }
-  const grade = res.grade || 'C'
-  if (!AUTO.grades.includes(grade)) { alog(`${res.direction} গ্রেড ${grade} — বাছা গ্রেডে নেই (${AUTO.grades.join('/')})`); return }
-  const an = sw.ok && sw.fp?.candles?.length ? FPM.analyzeFootprint({ source: 'ticks', align: true, step: sw.fp.step, candles: sw.fp.candles }, { nowMs: Date.now() }) : null
-  const sp = FPM.fpSupport(an, res.direction)
-  if (!sp.ok) { alog(`${res.direction} ${grade}+ — ট্রেড নয়: ${sp.why}`); return }
-  const dir = res.direction === 'CALL' ? 'call' : 'put'
-  const entry = res.entryTime && res.entryTime > nowS - 5 && res.entryTime < nowS + 90 ? res.entryTime : minStart + 60
-  const amount = autoAmount()
+  if (planLocked()) { alog('🔒 আজকের লক — কাল (ঢাকার সময়) খুলবে'); return }
+  if (!AUTO.scanAll && !AUTO.symbol) { alog('মার্কেট বাছা নেই'); return }
+
+  let items = []
+  if (AUTO.scanAll) {
+    const sw = await workerCall(`/scan?n=150&fp=12`, 'GET', null, 9000)
+    if (!sw.ok) { alog(`স্ক্যান ব্যর্থ (${sw.error || 'otc_down'})`); return }
+    scanInfo = { ready: sw.ready, want: sw.want }
+    items = sw.items || []
+    if (!items.length) { alog(`স্ক্যানার গরম হচ্ছে (${sw.ready}/${sw.want}) — ৫–৬ মিনিট লাগতে পারে`); return }
+  } else {
+    const sym = AUTO.symbol
+    const [cw, sw, yw] = await Promise.all([
+      workerCall(`/candles?symbol=${encodeURIComponent(sym)}&limit=150&fresh=1`, 'GET', null, 9000),
+      workerCall(`/stream?symbol=${encodeURIComponent(sym)}&fp=1&n=12`, 'GET', null, 9000),
+      workerCall('/symbols', 'GET', null, 6000),
+    ])
+    if (!cw.ok || !cw.candles?.length) { alog(`ক্যান্ডেল আনা যায়নি (${cw.error || 'otc_down'})`); return }
+    const meta = (yw.symbols || []).find((x) => x.symbol === sym) || {}
+    items = [{ symbol: sym, name: AUTO.name || sym, payout: meta.payout ?? null, otc: sym.endsWith('_otc'), age: sw.ok ? sw.age : null, candles: sw.ok && sw.candle ? mergeLiveSrv(cw.candles, sw.candle) : cw.candles, fp: sw.ok ? sw.fp : null }]
+  }
+  const t0 = Date.now()
+  const cnt = { stale: 0, payout: 0, few: 0, nosig: 0, grade: 0, fp: 0 }
+  const cands = []
+  for (const it of items) {
+    let e
+    try { e = evalItem(it, Date.now() / 1000) } catch (err) { e = { skip: 'few' }; console.error('evalItem', it.symbol, err?.message) }
+    if (e.ok) cands.push(e)
+    else cnt[e.skip] = (cnt[e.skip] || 0) + 1
+  }
+  const summary = `${items.length} মার্কেট · সিগনাল ${cands.length + cnt.grade + cnt.fp} · ফুটপ্রিন্ট মিলল ${cands.length}${cnt.payout ? ` · পেআউট<${AUTO.minPayout}%: ${cnt.payout}` : ''}${cnt.stale ? ` · ডেটা পুরোনো: ${cnt.stale}` : ''}`
+  if (!cands.length) {
+    const one = items.length === 1 ? items[0] : null
+    alog(`${summary} → ট্রেড নয়${one ? ' (' + (one.payout != null && one.payout < AUTO.minPayout ? `পেআউট ${one.payout}% < ${AUTO.minPayout}%` : 'সিগনাল/ফুটপ্রিন্ট মেলেনি') + ')' : ''}`)
+    return
+  }
+  // সবচেয়ে শক্তিশালী: গ্রেড → কনফিডেন্স → ফুটপ্রিন্ট মিল → পেআউট
+  cands.sort((x, y) => gradeRank[y.grade] - gradeRank[x.grade] || y.conf - x.conf || y.sp.hit - x.sp.hit || (y.it.payout || 0) - (x.it.payout || 0))
+  const best = cands[0]
+  const it = best.it
+  const dir = best.res.direction === 'CALL' ? 'call' : 'put'
+  const stake = stakeNow(it.payout)
+  if (AUTO.mode === 'real' && AUTO.plan && stake.usd > 50) { alog(`রিয়েল সীমা: $${stake.usd} > $৫০ — ট্রেড বাদ`); return }
+  const entry = best.res.entryTime && best.res.entryTime > Date.now() / 1000 - 5 && best.res.entryTime < Date.now() / 1000 + 90 ? best.res.entryTime : minStart + 60
   const tid = 'a' + Date.now().toString(36)
-  const r = await workerCall('/trade', 'POST', { tid, symbol: sym, dir, amount, entry, mode: AUTO.mode }, 10000)
+  const r = await workerCall('/trade', 'POST', { tid, symbol: it.symbol, dir, amount: stake.usd, entry, mode: AUTO.mode, minPayout: AUTO.minPayout }, 10000)
   if (!r.ok) { alog(`ট্রেড খোলা যায়নি: ${r.error || 'worker_err'}`); return }
-  autoOpen = { tid, step: AUTO.step, amount, dir, symbol: sym, grade, at: Date.now(), mode: AUTO.mode }
-  alog(`${res.direction} ${grade}+ · ফুটপ্রিন্ট ${sp.hit}/${sp.n} ✅ → $${amount} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
-  autoTell(`🤖 <b>${AUTO.mode === 'real' ? '💰 রিয়েল ট্রেড' : 'ডেমো ট্রেড'}</b>\n${esc(AUTO.name || sym)} · ${dir === 'call' ? '▲ CALL' : '▼ PUT'} · গ্রেড ${esc(grade)}+ · ফুটপ্রিন্ট ${sp.hit}/${sp.n} ✅\nঅ্যামাউন্ট: $${amount} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
+  autoOpen = { tid, step: AUTO.step, usd: stake.usd, bdt: stake.bdt, dir, symbol: it.symbol, name: it.name, grade: best.grade, at: Date.now(), mode: AUTO.mode, plan: AUTO.plan, payout: it.payout }
+  const dt = Date.now() - t0
+  alog(`${summary} → ${it.name} ${best.res.direction} ${best.grade}+ (ফুটপ্রিন্ট ${best.sp.hit}/${best.sp.n}, পেআউট ${it.payout}%) · ${amtText(stake.usd, stake.bdt)} · বিশ্লেষণ ${dt}ms`)
+  autoTell(`🤖 <b>${AUTO.mode === 'real' ? '💰 রিয়েল ট্রেড' : 'ডেমো ট্রেড'}</b>${AUTO.scanAll ? ' · সেরা সিগনাল' : ''}\n${esc(it.name)} · ${dir === 'call' ? '▲ CALL' : '▼ PUT'} · গ্রেড ${esc(best.grade)}+ · ফুটপ্রিন্ট ${best.sp.hit}/${best.sp.n} ✅ · পেআউট ${esc(it.payout)}%\nঅঙ্ক: ${esc(amtText(stake.usd, stake.bdt))}${stake.clamped ? ' (ন্যূনতম $১)' : ''} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})${AUTO.scanAll ? `\n${esc(summary)}` : ''}`)
 }
-setInterval(() => autoPilot().catch((e) => console.error('autopilot error:', e?.message)), 1000).unref?.()
+setInterval(() => autoPilot().catch((e) => console.error('autopilot error:', e?.message)), 500).unref?.()
+// ওয়ার্কারের স্ক্যানার জাগিয়ে রাখা (৩ মিনিট সাড়া না পেলে ও নিজে বন্ধ হয়)
+setInterval(() => {
+  if (!workerOn()) return
+  const on = AUTO.enabled && AUTO.scanAll
+  if (on || scanInfo.want) workerCall('/scan_cfg', 'POST', { on, min: AUTO.minPayout }, 6000).then((r) => { if (r.ok) scanInfo = { ready: r.ready, want: r.want } }).catch(() => {})
+}, 15000).unref?.()
 
 async function autoApply(b) {
   await autoLoad()
-  const out = { err: '' }
   if (b.symbol !== undefined) {
     const sy = String(b.symbol || '').trim()
     if (sy && !/^[A-Za-z0-9_#./\-]{2,32}$/.test(sy)) return { err: 'মার্কেট ঠিক নেই' }
     if (sy && sy !== AUTO.symbol) { AUTO.symbol = sy; AUTO.name = String(b.name || sy).slice(0, 40); AUTO.step = 0 }
   }
+  if (b.cur !== undefined) {
+    const c = b.cur === 'BDT' ? 'BDT' : 'USD'
+    if (c !== AUTO.cur) {
+      if (autoOpen) return { err: 'ট্রেড চলছে — শেষ হলে বদলান' }
+      AUTO.cur = c
+      AUTO.base = c === 'BDT' ? 150 : 1
+      AUTO.step = 0
+    }
+  }
+  if (b.rate !== undefined) {
+    const n = Number(b.rate)
+    if (!(n >= 80 && n <= 200)) return { err: 'ডলারের দাম ৮০–২০০ টাকার মধ্যে দিন' }
+    AUTO.rate = Math.round(n * 100) / 100
+  }
   if (b.base !== undefined) {
     const n = Number(b.base)
-    if (!(n >= 1 && n <= 6)) return { err: 'অ্যামাউন্ট ১–৬' }
-    if (AUTO.mode === 'real' && n > 3) return { err: 'রিয়েল মোডে শুরুর অ্যামাউন্ট সর্বোচ্চ $৩ (৫ ধাপে মোট ঝুঁকি $৯৩)' }
+    const usd = AUTO.cur === 'BDT' ? n / AUTO.rate : n
+    if (AUTO.cur === 'USD' ? !(n >= 1 && n <= 6) : !(n >= 50 && n <= 800)) return { err: AUTO.cur === 'USD' ? 'অঙ্ক $১–$৬' : 'অঙ্ক ৳৫০–৳৮০০' }
+    if (AUTO.mode === 'real' && usd > 3.0001) return { err: `রিয়েল মোডে শুরুর অঙ্ক সর্বোচ্চ $৩ (≈৳${Math.floor(3 * AUTO.rate)})` }
     AUTO.base = n; AUTO.step = 0
   }
+  if (b.steps !== undefined) {
+    const n = Number(b.steps)
+    if (!(n >= 2 && n <= 5)) return { err: 'ধাপ ২ থেকে ৫' }
+    AUTO.maxSteps = n
+    if (AUTO.step >= n) AUTO.step = 0
+  }
+  if (b.minPayout !== undefined) {
+    const n = Number(b.minPayout)
+    if (!(n >= 70 && n <= 99)) return { err: 'পেআউট ৭০–৯৯%' }
+    AUTO.minPayout = n
+  }
+  if (b.scanAll !== undefined) AUTO.scanAll = !!b.scanAll
+  if (b.plan !== undefined) {
+    if (autoOpen && !!b.plan !== AUTO.plan) return { err: 'ট্রেড চলছে — শেষ হলে বদলান' }
+    if (!!b.plan !== AUTO.plan) { AUTO.plan = !!b.plan; AUTO.step = 0; alog(AUTO.plan ? '📈 কম্পাউন্ডিং প্ল্যান চালু' : 'কম্পাউন্ডিং বন্ধ — সাধারণ মার্টিংগেল') }
+  }
+  if (b.planReset) { AUTO.vb = { ...(AUTO.vb || {}), [AUTO.mode]: null }; delete AUTO.vb[AUTO.mode]; vbGet(); AUTO.step = 0; alog('♻️ প্ল্যানের ভার্চুয়াল ব্যালেন্স ৳১০,০০০ থেকে নতুন') }
   if (b.grade !== undefined) { // টগল: A/B/C চাপলে বাছাইয়ে যোগ/বাদ; 'ALL' = তিনটিই
     const g = String(b.grade).toUpperCase()
     if (g === 'ALL') AUTO.grades = ['A', 'B', 'C']
@@ -970,7 +1108,7 @@ async function autoApply(b) {
       if (autoOpen) return { err: 'ট্রেড চলছে — শেষ হলে মোড বদলান' }
       if (nm === 'real') {
         if (b.confirmReal !== true) return { err: 'রিয়েল মোডে নিশ্চিতকরণ লাগবে' }
-        if (AUTO.base > 3) AUTO.base = 1
+        if ((AUTO.cur === 'BDT' ? AUTO.base / AUTO.rate : AUTO.base) > 3) AUTO.base = AUTO.cur === 'BDT' ? 150 : 1
       }
       AUTO.mode = nm
       AUTO.enabled = false // মোড বদলালে অটো বন্ধ — আবার নিজে চালু করতে হবে
@@ -979,17 +1117,19 @@ async function autoApply(b) {
       alog(nm === 'real' ? '💰 রিয়েল মোড চালু — অটো বন্ধ আছে, নিজে চালু করুন' : '🧪 ডেমো মোড')
     }
   }
-  if (b.reset) { AUTO = { ...AUTO_DEF, symbol: AUTO.symbol, name: AUTO.name, base: AUTO.base, grades: AUTO.grades, mode: AUTO.mode }; autoOpen = null; autoLog.length = 0 }
+  if (b.reset) { AUTO = { ...AUTO, step: 0, wins: 0, losses: 0, busted: 0, net: 0, trades: 0, fails: 0 }; autoOpen = null; autoLog.length = 0 }
   if (b.enabled === true) {
-    if (!AUTO.symbol) return { err: 'আগে মার্কেট বাছুন' }
+    if (!AUTO.scanAll && !AUTO.symbol) return { err: 'আগে মার্কেট বাছুন বা "সব মার্কেট স্ক্যান" চালু করুন' }
     if (!workerOn()) return { err: 'OTC ওয়ার্কার চালু নেই' }
     const st = await workerCall('/status', 'GET', null, 8000)
     if (st.status !== 'connected' || st.healthy !== true) return { err: 'Quotex থেকে ডেটা আসছে না — আগে OTC ঠিক করুন' }
+    if (AUTO.plan && planLocked()) return { err: 'আজকের দৈনিক টার্গেট/স্টপ পূরণ — প্ল্যান কাল খুলবে। (প্ল্যান বন্ধ করে সাধারণ মোডে চালাতে পারেন)' }
     AUTO.enabled = true
-    alog(`চালু · ${AUTO.mode === 'real' ? '💰 রিয়েল' : 'ডেমো'} · ${AUTO.name || AUTO.symbol} · $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+`)
-  } else if (b.enabled === false) { AUTO.enabled = false; alog('বন্ধ করা হয়েছে') }
+    if (AUTO.scanAll) workerCall('/scan_cfg', 'POST', { on: true, min: AUTO.minPayout }, 6000).then((r) => { if (r.ok) scanInfo = { ready: r.ready, want: r.want } }).catch(() => {})
+    alog(`চালু · ${AUTO.mode === 'real' ? '💰 রিয়েল' : 'ডেমো'} · ${AUTO.scanAll ? 'সব মার্কেট স্ক্যান' : AUTO.name || AUTO.symbol} · ${AUTO.plan ? 'কম্পাউন্ডিং' : amtText(...Object.values(stakeNow(null)).slice(0, 2))} · গ্রেড ${AUTO.grades.join('')} · পেআউট ≥${AUTO.minPayout}%`)
+  } else if (b.enabled === false) { AUTO.enabled = false; alog('বন্ধ করা হয়েছে'); workerCall('/scan_cfg', 'POST', { on: false, min: AUTO.minPayout }, 6000).catch(() => {}) }
   await autoSave()
-  return out
+  return { err: '' }
 }
 
 app.post('/api/auto/state', ipLimiter, auth, adminOnly, ah(async (req, res) => { await autoLoad(); res.json(autoState()) }))
@@ -1008,39 +1148,63 @@ async function autoTick() {
   if (t.state === 'pending' || t.state === 'open') { if (Date.now() - o.at > 6 * 60000) { autoOpen = null; alog('ফল পাওয়া যায়নি'); await autoTell('⚠️ অটো-ট্রেডের ফল পাওয়া যায়নি, ধাপ আগের মতোই থাকল।') } return }
   autoOpen = null
   AUTO.trades += 1
+  const tag = o.mode === 'real' ? '💰 ' : ''
   const bal = t.balAfter != null ? `\n${o.mode === 'real' ? 'রিয়েল' : 'ডেমো'} ব্যালেন্স: $${Number(t.balAfter).toFixed(2)}` : ''
+  const v = o.plan ? vbGet(o.mode) : null
+  const rate = AUTO.rate
+  const dayCheck = async () => {
+    if (!v) return
+    const prof = v.balance - v.dayStart
+    const tgt = (v.dayStart * PLAN.target) / 100
+    const stp = (v.dayStart * PLAN.stop) / 100
+    if (prof >= tgt || -prof >= stp) {
+      v.lockDate = dhakaDay()
+      alog(prof >= tgt ? '🎯 দৈনিক টার্গেট পূরণ — অটো লক, কাল খুলবে' : '🛑 দৈনিক স্টপ-লস ছুঁয়েছে — অটো লক, কাল খুলবে')
+      await autoTell(prof >= tgt
+        ? `🎯 <b>দৈনিক টার্গেট পূরণ!</b> আজ +৳${Math.round(prof)} (টার্গেট ৳${Math.round(tgt)})\nঅটো-ট্রেড আজকের জন্য লক। কাল (ঢাকার সময়) নিজে খুলবে।\nপ্ল্যান ব্যালেন্স: ৳${Math.round(v.balance)}`
+        : `🛑 <b>দৈনিক স্টপ-লস</b> আজ −৳${Math.round(-prof)} (সীমা ৳${Math.round(stp)})\nঅটো-ট্রেড আজকের জন্য লক, কাল খুলবে।\nপ্ল্যান ব্যালেন্স: ৳${Math.round(v.balance)}`)
+    }
+  }
   if (t.state === 'win') {
     AUTO.wins += 1
-    const pr = t.profit > 0 ? Number(t.profit) : null // ব্যালেন্সের পার্থক্য থেকে আসল লাভ; না পেলে আনুমানিক
-    AUTO.net = Math.round((AUTO.net + (pr ?? o.amount * 0.8)) * 100) / 100
+    const est = t.profitEst === true || !(t.profit > 0)
+    const pu = t.profit > 0 ? Number(t.profit) : r2(o.usd * ((o.payout || 80) / 100))
+    AUTO.net = r2(AUTO.net + pu)
     AUTO.step = 0
-    alog(`✅ জিত ${pr !== null ? '+$' + pr.toFixed(2) : '(লাভ অজানা)'}`)
-    await autoTell(`${o.mode === 'real' ? '💰 ' : ''}✅ <b>জিত</b> ${esc(o.symbol)} ${pr !== null ? '+$' + pr.toFixed(2) : '(লাভের অঙ্ক অজানা)'}${bal}\nপরের ট্রেড: $${autoAmount()} (ধাপ ১/${AUTO.maxSteps})`)
+    if (v) { v.balance = r2(v.balance + pu * rate); v.wins += 1 }
+    const pt = `${est ? '≈' : ''}+$${pu.toFixed(2)}${est ? ' (অনুমান)' : ''}${AUTO.cur === 'BDT' || o.plan ? ` (≈৳${Math.round(pu * rate)})` : ''}`
+    alog(`✅ জিত ${pt}`)
+    await autoTell(`${tag}✅ <b>জিত</b> ${esc(o.name || o.symbol)} ${pt}${bal}${v ? `\nপ্ল্যান: ৳${Math.round(v.balance)} (আজ ${v.balance - v.dayStart >= 0 ? '+' : ''}৳${Math.round(v.balance - v.dayStart)})` : ''}\nপরের ট্রেড: ${esc(amtText(...Object.values(stakeNow(null)).slice(0, 2)))} (ধাপ ১/${AUTO.maxSteps})`)
+    await dayCheck()
   } else if (t.state === 'loss') {
     AUTO.losses += 1
-    AUTO.net = Math.round((AUTO.net - o.amount) * 100) / 100
+    AUTO.net = r2(AUTO.net - o.usd)
     AUTO.step += 1
+    if (v) { v.balance = r2(v.balance - o.bdt); v.losses += 1 }
     if (AUTO.step >= AUTO.maxSteps) {
       AUTO.busted += 1
       AUTO.step = 0
       AUTO.enabled = false
-      alog(`❌ হার −$${o.amount} · ${AUTO.maxSteps} ধাপ শেষ, অটো বন্ধ`)
+      alog(`❌ হার −$${o.usd} · ${AUTO.maxSteps} ধাপ শেষ, অটো বন্ধ`)
       await autoTell(`🛑 <b>${AUTO.maxSteps} ধাপ পরপর হার</b> — অটো-ট্রেড নিজে বন্ধ হলো।${bal}`, autoKbLazy())
     } else {
-      alog(`❌ হার −$${o.amount}`)
-      await autoTell(`${o.mode === 'real' ? '💰 ' : ''}❌ <b>হার</b> ${esc(o.symbol)} −$${o.amount}${bal}\nপরের ট্রেড: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
+      alog(`❌ হার −$${o.usd}`)
+      await autoTell(`${tag}❌ <b>হার</b> ${esc(o.name || o.symbol)} −$${o.usd}${bal}${v ? `\nপ্ল্যান: ৳${Math.round(v.balance)} (আজ ${v.balance - v.dayStart >= 0 ? '+' : ''}৳${Math.round(v.balance - v.dayStart)})` : ''}\nপরের ট্রেড: ${esc(amtText(...Object.values(stakeNow(null)).slice(0, 2)))} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps})`)
     }
+    await dayCheck()
   } else {
     AUTO.trades -= 1
     AUTO.fails = (AUTO.fails || 0) + 1
+    const benign = t.state === 'skipped' && /^(payout_low|late|market_closed)/.test(t.error || '')
     alog(`ট্রেড হয়নি: ${t.state}${t.error ? ' ' + t.error : ''}`)
+    if (benign) AUTO.fails = Math.max(0, AUTO.fails - 1) // পেআউট কমে যাওয়া/দেরি — সিস্টেমের ত্রুটি নয়
     if (AUTO.fails >= 3) {
       AUTO.enabled = false
       AUTO.fails = 0
       alog('পরপর ৩ বার ট্রেড হয়নি — অটো বন্ধ')
       await autoTell(`🛑 পরপর ৩ বার ট্রেড খোলা যায়নি — অটো-ট্রেড নিজে বন্ধ হলো।\nশেষ কারণ: ${esc(t.state)}${t.error ? ': ' + esc(t.error) : ''}`, autoKbLazy())
     } else {
-      await autoTell(`⚠️ ট্রেড হয়নি/ফল অজানা (${esc(t.state)}${t.error ? ': ' + esc(t.error) : ''})। ধাপ বদলায়নি।`)
+      await autoTell(`⚠️ ট্রেড হয়নি (${esc(t.state)}${t.error ? ': ' + esc(t.error) : ''})। ধাপ বদলায়নি।`)
     }
     autoSave()
     return
@@ -1048,21 +1212,29 @@ async function autoTick() {
   AUTO.fails = 0
   autoSave()
 }
-setInterval(() => autoTick().catch((e) => console.error('auto tick error:', e?.message)), 5000).unref?.()
+setInterval(() => autoTick().catch((e) => console.error('auto tick error:', e?.message)), 4000).unref?.()
 
 // ── অ্যাডমিন বটের বাটন-মেনু ──────────────────────────────────────
 const SSID_HELP = '🔑 <b>নতুন SSID দেওয়ার নিয়ম</b>\n১) ফোনের Chrome-এ Quotex ডেমো (/en/demo-trade) খুলে লগইন থাকুন\n২) "Quotex SSID" বুকমার্ক চালান → টোকেন কপি\n৩) কপি হলে Quotex ট্যাবটা <b>বন্ধ করুন</b> (লগআউট নয়)\n৪) এখানে পাঠান:\n<code>/otcssid টোকেন</code>'
 function autoText() {
   const wr = AUTO.wins + AUTO.losses ? Math.round((AUTO.wins * 100) / (AUTO.wins + AUTO.losses)) : 0
-  return `🤖 <b>অটো-ট্রেড</b> · মোড: ${AUTO.mode === 'real' ? '💰 <b>রিয়েল</b>' : '🧪 ডেমো'} · ${AUTO.enabled ? '🟢 চালু' : '🔴 বন্ধ'}\nমার্কেট: ${esc(AUTO.name || AUTO.symbol || '— মিনি অ্যাপ থেকে বাছুন')}\nপরের অ্যামাউন্ট: $${autoAmount()} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps}) · শুরু $${AUTO.base} · গ্রেড ${AUTO.grades.join('+ ')}+${autoOpen ? '\n⏳ ট্রেড চলছে: ' + (autoOpen.dir === 'call' ? '▲' : '▼') + ' $' + autoOpen.amount : ''}\nট্রেড ${AUTO.trades} · জিত ${AUTO.wins} · হার ${AUTO.losses} (${wr}%) · ৫-ধাপ ব্যর্থ ${AUTO.busted}\nনেট: ${AUTO.net >= 0 ? '+' : ''}$${AUTO.net}${autoLog.length ? '\nশেষ: ' + esc(autoLog[autoLog.length - 1].msg) : ''}`
+  const st = stakeNow(null)
+  const v = AUTO.plan ? vbGet() : null
+  return `🤖 <b>অটো-ট্রেড</b> · মোড: ${AUTO.mode === 'real' ? '💰 <b>রিয়েল</b>' : '🧪 ডেমো'} · ${AUTO.enabled ? '🟢 চালু' : '🔴 বন্ধ'}\nমার্কেট: ${AUTO.scanAll ? '🌐 সব মার্কেট স্ক্যান (OTC + রিয়েল)' : esc(AUTO.name || AUTO.symbol || '— মিনি অ্যাপ থেকে বাছুন')}\nপরের অঙ্ক: ${esc(amtText(st.usd, st.bdt))} (ধাপ ${AUTO.step + 1}/${AUTO.maxSteps}) · মুদ্রা ${AUTO.cur === 'BDT' ? '৳ BDT (১$=৳' + AUTO.rate + ')' : '$ USD'}\nগ্রেড ${AUTO.grades.join(' ')} · ন্যূনতম পেআউট ${AUTO.minPayout}%${AUTO.plan ? '\n📈 কম্পাউন্ডিং ON' + (v ? ` · ৳${Math.round(v.balance)} · আজ ${v.balance - v.dayStart >= 0 ? '+' : ''}৳${Math.round(v.balance - v.dayStart)} / টার্গেট ৳${Math.round((v.dayStart * PLAN.target) / 100)}${v.lockDate === dhakaDay() ? ' · 🔒 লক' : ''}` : '') : ''}${autoOpen ? '\n⏳ ট্রেড চলছে: ' + (autoOpen.dir === 'call' ? '▲' : '▼') + ' ' + esc(autoOpen.name || autoOpen.symbol) : ''}\nট্রেড ${AUTO.trades} · জিত ${AUTO.wins} · হার ${AUTO.losses} (${wr}%) · ব্যর্থ-চক্র ${AUTO.busted} · নেট ${AUTO.net >= 0 ? '+' : ''}$${AUTO.net}${autoLog.length ? '\nশেষ: ' + esc(autoLog[autoLog.length - 1].msg) : ''}`
 }
 function autoKb() {
   const on = AUTO.enabled
+  const tick = (c, t) => (c ? '✅ ' : '') + t
+  const baseChips = AUTO.cur === 'BDT' ? [100, 150, 250, 400] : [1, 2, 3, 4, 5]
   return { inline_keyboard: [
     [{ text: on ? '⏹ বন্ধ করুন' : '▶️ চালু করুন', callback_data: on ? 'au:off' : 'au:on' }, { text: '🔄 রিফ্রেশ', callback_data: 'au:st' }],
-    [1, 2, 3, 5].map((n) => ({ text: (AUTO.base === n ? '✅ ' : '') + '$' + n, callback_data: 'au:b' + n })),
+    baseChips.map((n) => ({ text: tick(AUTO.base === n, (AUTO.cur === 'BDT' ? '৳' : '$') + n), callback_data: 'au:b' + n })),
+    [{ text: tick(AUTO.cur === 'USD', '$ USD'), callback_data: 'au:cUSD' }, { text: tick(AUTO.cur === 'BDT', '৳ BDT'), callback_data: 'au:cBDT' }],
+    [2, 3, 4, 5].map((n) => ({ text: tick(AUTO.maxSteps === n, n + ' ধাপ'), callback_data: 'au:s' + n })),
     [...['A', 'B', 'C'].map((g) => ({ text: (AUTO.grades.includes(g) ? '✅ ' : '⬜ ') + g, callback_data: 'au:g' + g })), { text: 'সব', callback_data: 'au:gALL' }],
-    [{ text: (AUTO.mode === 'demo' ? '✅ ' : '') + '🧪 ডেমো', callback_data: 'au:mdemo' }, { text: (AUTO.mode === 'real' ? '✅ ' : '') + '💰 রিয়েল', callback_data: 'au:mreal' }],
+    [85, 88, 90, 92].map((n) => ({ text: tick(AUTO.minPayout === n, 'পেআউট ' + n + '%'), callback_data: 'au:p' + n })),
+    [{ text: (AUTO.scanAll ? '✅ ' : '⬜ ') + '🌐 সব মার্কেট স্ক্যান', callback_data: 'au:sc' }, { text: (AUTO.plan ? '✅ ' : '⬜ ') + '📈 কম্পাউন্ডিং', callback_data: 'au:pl' }],
+    [{ text: tick(AUTO.mode === 'demo', '🧪 ডেমো'), callback_data: 'au:mdemo' }, { text: tick(AUTO.mode === 'real', '💰 রিয়েল'), callback_data: 'au:mreal' }],
     [{ text: '♻️ হিসাব রিসেট', callback_data: 'au:rs' }, { text: '📡 OTC স্ট্যাটাস', callback_data: 'ot:st' }],
   ] }
 }
@@ -1082,7 +1254,7 @@ async function otcStatusText() {
   const icon = ok ? '🟢' : st.status === 'pin_required' ? '🔐' : st.status === 'connected' ? '🟠' : '🔴'
   const verdict = ok ? 'ডেটা আসছে ✅' : st.status === 'connected' ? 'সকেট খোলা কিন্তু ডেটা আসছে না ❌ (SSID বাতিল হতে পারে)' : 'সংযোগ নেই ❌'
   const ago = (v) => (v == null ? '—' : v + 's আগে')
-  return `${icon} <b>OTC</b>: ${esc(st.status)} — ${verdict}\nঅ্যাকাউন্ট: ${esc(st.email || '—')} (${esc(st.mode)})\nখোলা OTC পেয়ার: ${esc(st.openPairs)}/${esc(st.pairs)} · রিয়েল (Quotex) খোলা: ${esc(st.realOpen ?? 0)}\nশেষ লাইভ টিক: ${ago(st.lastTickAgo)}\nশেষ সফল ডেটা-পরীক্ষা: ${ago(st.probeOkAgo)} (ব্যর্থ: ${esc(st.probeFails || 0)})${st.probeErr ? '\nপরীক্ষার ত্রুটি: ' + esc(st.probeErr) : ''}${st.error ? '\nসমস্যা: ' + esc(st.error) : ''}`
+  return `${icon} <b>OTC</b>: ${esc(st.status)} — ${verdict}\nঅ্যাকাউন্ট: ${esc(st.email || '—')} (${esc(st.mode)})\nখোলা OTC পেয়ার: ${esc(st.openPairs)}/${esc(st.pairs)} · রিয়েল (Quotex) খোলা: ${esc(st.realOpen ?? 0)}\nশেষ লাইভ টিক: ${ago(st.lastTickAgo)}\nশেষ সফল ডেটা-পরীক্ষা: ${ago(st.probeOkAgo)} (ব্যর্থ: ${esc(st.probeFails || 0)})${st.probeErr ? '\nপরীক্ষার ত্রুটি: ' + esc(st.probeErr) : ''}${st.error ? '\nসমস্যা: ' + esc(st.error) : ''}${st.scan?.on ? `\n🌐 স্ক্যানার: ${esc(st.scan.ready)}/${esc(st.scan.want)} মার্কেট গরম (পেআউট ≥${esc(st.scan.min)}%)` : ''}`
 }
 // বাটন চাপ (callback): au:* ও ot:*
 async function menuCallback(cb, data) {
@@ -1097,14 +1269,19 @@ async function menuCallback(cb, data) {
     else if (k === 'off') r = await autoApply({ enabled: false })
     else if (k === 'rs') r = await autoApply({ reset: true })
     else if (k === 'mdemo') r = await autoApply({ mode: 'demo' })
+    else if (k === 'sc') r = await autoApply({ scanAll: !AUTO.scanAll })
+    else if (k === 'pl') r = await autoApply({ plan: !AUTO.plan })
+    else if (/^c(USD|BDT)$/.test(k)) r = await autoApply({ cur: k.slice(1) })
+    else if (/^s[2-5]$/.test(k)) r = await autoApply({ steps: Number(k.slice(1)) })
+    else if (/^p\d+$/.test(k)) r = await autoApply({ minPayout: Number(k.slice(1)) })
+    else if (/^b\d+$/.test(k)) r = await autoApply({ base: Number(k.slice(1)) })
+    else if (/^g(A|B|C|ALL)$/.test(k)) r = await autoApply({ grade: k.slice(1) })
     else if (k === 'mreal') {
       await ack('⚠️ নিশ্চিত করুন')
-      await edit('💰 <b>রিয়েল ব্যালেন্সে অটো-ট্রেড?</b>\nএখানে আসল টাকা ঝুঁকিতে। হারলে টাকা চলে যাবে, মার্টিংগেলে ৫ ধাপ পরপর হারলে শুরুর অঙ্কের ৩১ গুণ পর্যন্ত লোকসান।\nমোড বদলালে অটো বন্ধ থাকবে, নিজে চালু করতে হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।', { inline_keyboard: [[{ text: '✅ হ্যাঁ, রিয়েল', callback_data: 'au:mrealok' }, { text: '❌ না', callback_data: 'au:st' }]] })
+      await edit('💰 <b>রিয়েল ব্যালেন্সে অটো-ট্রেড?</b>\nএখানে আসল টাকা ঝুঁকিতে। হারলে টাকা চলে যাবে, মার্টিংগেলে সব ধাপ পরপর হারলে শুরুর অঙ্কের কয়েকগুণ পর্যন্ত লোকসান।\nমোড বদলালে অটো বন্ধ থাকবে, নিজে চালু করতে হবে। শুরুর অঙ্ক সর্বোচ্চ $৩।', { inline_keyboard: [[{ text: '✅ হ্যাঁ, রিয়েল', callback_data: 'au:mrealok' }, { text: '❌ না', callback_data: 'au:st' }]] })
       return
     }
     else if (k === 'mrealok') r = await autoApply({ mode: 'real', confirmReal: true })
-    else if (/^b\d$/.test(k)) r = await autoApply({ base: Number(k.slice(1)) })
-    else if (/^g(A|B|C|ALL)$/.test(k)) r = await autoApply({ grade: k.slice(1) })
     await ack(r.err ? '⚠️ ' + r.err : k === 'on' ? '🟢 চালু' : k === 'off' ? '🔴 বন্ধ' : '✅')
     await edit(autoText() + (r.err ? `\n\n⚠️ ${esc(r.err)}` : ''), autoKb())
     return
