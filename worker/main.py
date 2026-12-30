@@ -68,7 +68,8 @@ TRADE_MAX_AMOUNT_REAL = 50.0
 PIN_EVENT = threading.Event()
 PIN_BOX = {"code": ""}
 RECONNECT = threading.Event()
-DISC = {"on": False}  # অ্যাডমিন 'ডিসকানেক্ট' চাপলে true — নতুন SSID না আসা পর্যন্ত কোনো লগইন চেষ্টা নয়
+HB = {"t": 0.0}
+DISC = {"on": os.path.exists("disc.flag")}  # অ্যাডমিন 'ডিসকানেক্ট' চাপলে true — নতুন SSID না আসা পর্যন্ত কোনো লগইন চেষ্টা নয়
 SESSION_READY = threading.Event()  # Node সার্ভার সংরক্ষিত সেশন ফেরত দিলে (বা ৬০ সেকেন্ড পরে) সেট হয়
 SESSION_FILE = os.path.join(os.getcwd(), "session.json")  # pyquotex এখানেই সেশন (টোকেন+কুকি) রাখে
 
@@ -303,10 +304,18 @@ class Engine:
     def start(self):
         threading.Thread(target=self._thread, daemon=True, name="quotex").start()
 
+    async def _hb(self):
+        """ইঞ্জিনের ইভেন্ট-লুপ বেঁচে আছে তার নাড়ি — আটকে গেলে ওয়াচডগ প্রসেস রিস্টার্ট করবে।"""
+        while True:
+            HB["t"] = time.time()
+            await asyncio.sleep(1)
+
     def _thread(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.lock = asyncio.Lock()
+        HB["t"] = time.time()
+        self.loop.create_task(self._hb())
         self.loop.run_until_complete(self._main())
 
     async def _main(self):
@@ -1301,6 +1310,11 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": "bad_ssid"})
             CREDS["ssid"] = ssid
             DISC["on"] = False
+            try:
+                if os.path.exists("disc.flag"):
+                    os.remove("disc.flag")
+            except Exception:  # noqa: BLE001
+                pass
             RECONNECT.set()
             return self._send(200, {"ok": True})
         if u.path == "/trade":
@@ -1342,6 +1356,10 @@ class H(BaseHTTPRequestHandler):
             CREDS["ssid"] = ""
             DISC["on"] = True
             try:
+                open("disc.flag", "w").write("1")  # রিস্টার্টেও মনে রাখা
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 if os.path.exists(SESSION_FILE):
                     os.remove(SESSION_FILE)
             except Exception:  # noqa: BLE001
@@ -1359,6 +1377,20 @@ def main():
         log.error("WORKER_SECRET নেই বা ছোট (১২+ অক্ষর) — ওয়ার্কার চালু হলো না")
         raise SystemExit(1)
     ENGINE.start()
+
+    def _watchdog():
+        import faulthandler
+        while True:
+            time.sleep(10)
+            if HB["t"] and time.time() - HB["t"] > 75:
+                log.error("WATCHDOG: ইঞ্জিন লুপ %.0fs আটকে — স্ট্যাক ডাম্প করে রিস্টার্ট", time.time() - HB["t"])
+                try:
+                    faulthandler.dump_traceback(all_threads=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                os._exit(3)  # start.sh ১৫ সেকেন্ডে আবার চালু করে
+
+    threading.Thread(target=_watchdog, daemon=True, name="watchdog").start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     log.info("listening on 127.0.0.1:%s", PORT)
     srv.serve_forever()
