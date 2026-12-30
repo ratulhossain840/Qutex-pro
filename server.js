@@ -1143,7 +1143,7 @@ async function autoTick() {
   const r = await workerCall('/trades', 'GET', null, 8000)
   if (!r.ok) return
   const t = (r.trades || []).find((x) => x.tid === o.tid)
-  if (!t) { if (Date.now() - o.at > 5 * 60000) autoOpen = null; return }
+  if (!t) { if (Date.now() - o.at > 150000) { autoOpen = null; alog('ট্রেডের তথ্য হারিয়ে গেছে (ওয়ার্কার রিস্টার্ট?)'); await autoTell('⚠️ ওয়ার্কার রিস্টার্ট হওয়ায় চলমান ট্রেডের ফল হারিয়েছে — Quotex-এ নিজে দেখে নিন। ধাপ আগের মতোই থাকল।') } return }
   if (t.state === 'pending' || t.state === 'open') { if (Date.now() - o.at > 6 * 60000) { autoOpen = null; alog('ফল পাওয়া যায়নি'); await autoTell('⚠️ অটো-ট্রেডের ফল পাওয়া যায়নি, ধাপ আগের মতোই থাকল।') } return }
   autoOpen = null
   AUTO.trades += 1
