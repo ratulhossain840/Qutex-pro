@@ -524,7 +524,7 @@ export default function App() {
       }
       // ── ১) তাজা ক্যান্ডেল আনা + ইঞ্জিন (৫০ সেকেন্ডের পরে চলমান ক্যান্ডেলসহ) ──
       const fetchAndAnalyse = async () => {
-        const r = await fetchCandles(market.td, activeKey, { size: 150 })
+        const r = await fetchCandles(market.td, activeKey, { size: 150, fresh: true }) // fresh: ওয়ার্কারের ১৫s ক্যাশ এড়িয়ে তাজা ইতিহাস
         if (!r.ok) return { err: r.error, msg: r.message }
         // OTC (সার্ভার-মোড): ইতিহাসে চলমান ক্যান্ডেল পুরোনো/অনুপস্থিত থাকতে পারে — লাইভ টিক দিয়ে তাজা করা
         if (qxSym && (market.otc || r.src === 'qx')) {
@@ -581,9 +581,18 @@ export default function App() {
             const c1 = fx(g.candle1, lastC(f.closed))
             g = { ...g, candle1: c1, candle2: fx(g.candle2, c1.close), anchorT: candleTime(f.closed[f.closed.length - 1]) }
           }
+          // সিগনাল ও ঘোস্ট যেন উল্টো না দেখায়: Gemini উল্টো বললে ঘোস্ট ক্যান্ডেলকে সিগনালের দিকে প্রতিফলিত (mirror) করা — আকার একই, শুধু দিক বদল
+          let adjusted = false
+          if (g.ok && g.candle1 && g.candle2 && res.direction && (res.direction === 'CALL') !== (g.candle1.close >= g.candle1.open)) {
+            const o1 = g.candle1.open
+            const n1 = { open: o1, close: o1 - (g.candle1.close - o1), high: o1 + (o1 - g.candle1.low), low: o1 - (g.candle1.high - o1) }
+            const o2 = n1.close
+            const n2 = { open: o2, close: o2 - (g.candle2.close - g.candle2.open), high: o2 + (g.candle2.open - g.candle2.low), low: o2 - (g.candle2.high - g.candle2.open) }
+            g = { ...g, candle1: n1, candle2: n2 }
+            adjusted = true
+          }
           const agrees = g.ok && res.direction ? (res.direction === 'CALL') === (g.candle1.close >= g.candle1.open) : g.agrees ?? null
-          setGhost({ ...g, agrees })
-          if (g.ok && agrees === false) haptic('warning')
+          setGhost({ ...g, agrees, adjusted })
         })
         .catch(() => {})
         .finally(() => setGhostBusy(false))
@@ -875,7 +884,8 @@ export default function App() {
               {ghost.ok && (
                 <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>
                   {L('ghost.model', { m: ghost.model, k: ghost.keyIndex, s: (ghost.ms / 1000).toFixed(1) })}
-                  {ghost.agrees === true && <div style={{ color: C.green }}>{L('ghost.agree')}</div>}
+                  {ghost.adjusted && <div style={{ color: C.muted }}>ℹ️ Gemini উল্টো দিক বলেছিল — ঘোস্ট সিগনালের দিকে মেলানো হয়েছে (সিগনাল ইঞ্জিনই সিদ্ধান্ত দেয়)</div>}
+                  {ghost.agrees === true && !ghost.adjusted && <div style={{ color: C.green }}>{L('ghost.agree')}</div>}
                   {ghost.agrees === false && <div style={{ color: C.red, fontWeight: 700 }}>{L('ghost.disagree')}</div>}
                 </div>
               )}
@@ -896,7 +906,7 @@ export default function App() {
         <div style={{ padding: '10px 12px 0' }}>
           <div style={{ background: C.card, borderRadius: 12, padding: 10, border: `1px solid ${auto?.mode === 'real' ? C.red : auto?.enabled ? C.green : C.border}` }}>
             <Btn onClick={() => setAutoOpenP((v) => !v)} style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'transparent', color: C.text, fontWeight: 800, fontSize: 12.5, padding: '2px 0' }}>
-              <span>🤖 অটো-ট্রেড ({auto?.mode === 'real' ? '💰 রিয়েল' : 'ডেমো'} · শুধু অ্যাডমিন){auto?.enabled ? ' · 🟢 চালু' : ''}</span><span style={{ color: C.muted }}>{autoOpenP ? '▲' : '▼'}</span>
+              <span>🤖 অটো-ট্রেড ({auto?.mode === 'real' ? '💰 রিয়েল' : auto?.mode === 'tournament' ? '🏆 টুর্নামেন্ট' : 'ডেমো'} · শুধু অ্যাডমিন){auto?.enabled ? ' · 🟢 চালু' : ''}</span><span style={{ color: C.muted }}>{autoOpenP ? '▲' : '▼'}</span>
             </Btn>
             {autoOpenP && (
               <div style={{ marginTop: 8, fontSize: 11.5, color: C.text }}>
@@ -913,7 +923,18 @@ export default function App() {
                         }}
                         style={{ flex: 1, padding: 10, borderRadius: 8, fontWeight: 800, fontSize: 12, background: auto.mode === 'real' ? C.red : C.panel, color: auto.mode === 'real' ? '#000' : C.muted, border: `1px solid ${C.border}` }}
                       >💰 রিয়েল</Btn>
+                      <Btn disabled={autoBusy} onClick={() => auto.mode !== 'tournament' && autoSet({ mode: 'tournament' })} style={{ flex: 1, padding: 10, borderRadius: 8, fontWeight: 800, fontSize: 12, background: auto.mode === 'tournament' ? C.gold : C.panel, color: auto.mode === 'tournament' ? '#000' : C.muted, border: `1px solid ${C.border}` }}>🏆 টুর্নামেন্ট</Btn>
                     </div>
+                    {auto.mode === 'tournament' && (
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
+                        <span style={{ color: C.muted }}>🏆 টুর্নামেন্ট ID (ফাঁকা রাখলে নিজে খুঁজবে):</span>
+                        <input
+                          type="number" inputMode="numeric" defaultValue={auto.tid || ''} key={'t' + auto.tid} placeholder="ঐচ্ছিক"
+                          onBlur={(e) => { const n = Number(e.target.value); if (n && n !== auto.tid) autoSet({ tid: n }) }}
+                          style={{ width: 150, padding: 6, borderRadius: 6, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 12 }}
+                        />
+                      </div>
+                    )}
                     {auto.mode === 'real' && <div style={{ color: C.red, marginBottom: 6, fontWeight: 700 }}>⚠️ রিয়েল মোড: আসল টাকায় ট্রেড হবে। শুরুর অঙ্ক সর্বোচ্চ $৪।</div>}
                     <Btn disabled={autoBusy} onClick={() => autoSet({ scanAll: !auto.scanAll })} style={{ width: '100%', padding: 11, borderRadius: 8, fontWeight: 800, fontSize: 12.5, marginBottom: 6, background: auto.scanAll ? C.blue : C.panel, color: auto.scanAll ? '#000' : C.text, border: `1px solid ${C.border}` }}>
                       {auto.scanAll ? '✅' : '⬜'} 🌐 এনালাইসিস All মার্কেট (রিয়েল + OTC)
@@ -951,12 +972,13 @@ export default function App() {
                       const chip = (on, onClick, label, k) => (
                         <Btn key={k} disabled={autoBusy} onClick={onClick} style={{ padding: '6px 11px', borderRadius: 6, fontWeight: 800, fontSize: 11.5, background: on ? C.blue : C.panel, color: on ? '#000' : C.text, border: `1px solid ${C.border}` }}>{label}</Btn>
                       )
-                      const bdt = auto.cur === 'BDT'
-                      const chips = bdt ? [100, 200, 300, 400, 500] : [1, 2, 3, 4, 5]
+                      const bdt = auto.cur === 'BDT' && auto.mode !== 'tournament'
+                      const tour = auto.mode === 'tournament'
+                      const chips = tour ? [1, 2, 3, 4, 5, 10, 20, 30] : bdt ? [100, 200, 300, 400, 500] : [1, 2, 3, 4, 5]
                       const row = { display: 'flex', gap: 6, marginTop: 8, alignItems: 'center', flexWrap: 'wrap' }
                       return (
                         <>
-                          <div style={row}>
+                          {!tour && <div style={row}>
                             <span style={{ color: C.muted }}>Quotex মুদ্রা:</span>
                             {chip(!bdt, () => autoSet({ cur: 'USD' }), '$ USD', 'u')}
                             {chip(bdt, () => autoSet({ cur: 'BDT' }), '৳ BDT', 'b')}
@@ -968,11 +990,11 @@ export default function App() {
                               style={{ width: 62, padding: 6, borderRadius: 6, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 12 }}
                             />
                             </>)}
-                          </div>
+                          </div>}
                           {(
                             <div style={row}>
                               <span style={{ color: C.muted }}>শুরুর অঙ্ক:</span>
-                              {chips.filter((n) => auto.mode !== 'real' || (bdt ? n <= 500 : n <= 4)).map((n) => chip(auto.base === n, () => autoSet({ base: n }), (bdt ? '৳' : '$') + n, n))}
+                              {chips.filter((n) => auto.mode !== 'real' || (tour ? true : bdt ? n <= 500 : n <= 4)).map((n) => chip(auto.base === n, () => autoSet({ base: n }), (bdt ? '৳' : '$') + n, n))}
                             </div>
                           )}
                           <div style={row}>
