@@ -282,6 +282,52 @@ class ReconnectRequested(Exception):
 S5_SPAN = 15 * 60  # সেকেন্ড: নতুন মার্কেট বাছলে এত পেছন পর্যন্ত ৫-সেকেন্ড ক্যান্ডেল থেকে ইতিহাস গড়া হয়
 
 
+def _tourn_scan(obj, path="", depth=0, out=None, seen=None):
+    """লাইব্রেরির ভেতরের ডেটায় 'tournament' সংক্রান্ত কী/আইডি খোঁজা (ডিবাগ + অটো-ডিটেক্ট)।"""
+    out = [] if out is None else out
+    seen = set() if seen is None else seen
+    if depth > 5 or id(obj) in seen or len(out) > 60:
+        return out
+    seen.add(id(obj))
+    try:
+        if isinstance(obj, dict):
+            for k, v in list(obj.items())[:200]:
+                kp = f"{path}.{k}"
+                if re.search(r"tourn", str(k), re.I):
+                    out.append((kp, repr(v)[:160]))
+                if isinstance(v, (dict, list, tuple)):
+                    _tourn_scan(v, kp, depth + 1, out, seen)
+        elif isinstance(obj, (list, tuple)):
+            for n, v in enumerate(list(obj)[:100]):
+                if isinstance(v, (dict, list, tuple)):
+                    _tourn_scan(v, f"{path}[{n}]", depth + 1, out, seen)
+        elif hasattr(obj, "__dict__"):
+            for k, v in list(vars(obj).items())[:200]:
+                kp = f"{path}.{k}"
+                if re.search(r"tourn", str(k), re.I):
+                    out.append((kp, repr(v)[:160]))
+                if isinstance(v, (dict, list, tuple)) or hasattr(v, "__dict__"):
+                    _tourn_scan(v, kp, depth + 1, out, seen)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def find_tournament_id(client):
+    """লাইব্রেরির ডেটায় টুর্নামেন্টের সংখ্যাসূচক আইডি থাকলে সেটা (অনুমানভিত্তিক খোঁজা — নিশ্চিত নয়)।"""
+    try:
+        for path, val in _tourn_scan(getattr(client, "api", client), "api"):
+            v = val.strip("'\" ")
+            if re.search(r"tourn\w*id$", path, re.I) and v.isdigit() and int(v) > 0:
+                return int(v)
+            m = re.search(r"['\"]?(?:tournament_?id|id)['\"]?\s*[:=]\s*['\"]?(\d{1,10})", val, re.I)
+            if m and int(m.group(1)) > 0 and re.search(r"tourn", path, re.I):
+                return int(m.group(1))
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
 class Engine:
     """Quotex সংযোগ আলাদা থ্রেডে (নিজের asyncio লুপ) — যাতে PIN-এর অপেক্ষা HTTP আটকায় না।
 
@@ -953,7 +999,20 @@ class Engine:
             if c is None or S["status"] != "connected":
                 rec["state"], rec["error"] = "skipped", "not_connected"
                 return
-            c.set_account_mode("REAL" if rec.get("mode") == "real" else "PRACTICE")
+            if rec.get("mode") == "tournament":
+                # টুর্নামেন্ট = বিশেষ PRACTICE অ্যাকাউন্ট; tournament_id লাগে (pyquotex ডক: change_account("PRACTICE", tournament_id=…))
+                tid_use = int(rec.get("tournId") or 0) or find_tournament_id(c)
+                if not tid_use:
+                    rec["state"], rec["error"] = "failed", "tournament_id_not_found — বটে /tdebug পাঠান"
+                    return
+                try:
+                    await asyncio.wait_for(c.change_account("PRACTICE", tournament_id=tid_use), 15)
+                except Exception as e:  # noqa: BLE001
+                    rec["state"], rec["error"] = "failed", f"tournament_switch: {type(e).__name__}: {e}"[:140]
+                    return
+                await asyncio.sleep(1.0)
+            else:
+                c.set_account_mode("REAL" if rec.get("mode") == "real" else "PRACTICE")
             patch_profile(c)
             try:
                 rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 4))
@@ -1043,9 +1102,12 @@ class Engine:
             if not win:
                 # হার: স্টেক কাটা যায় ঠিক ট্রেড খোলার সময় — লোকসান = স্টেক (নিশ্চিত), ব্যালেন্স = আগের − স্টেক
                 rec["profit"] = -round(amt, 2)
-                if bb is not None:
-                    rec["balAfter"] = round(bb - amt, 2)
-                    rec["balEst"] = not (got is not None and abs(got - (bb - amt)) < 0.02)
+                # প্রকৃত (মাপা) ব্যালেন্স সবচেয়ে নির্ভরযোগ্য; আগের ব্যালেন্স (bb) পুরোনো হলে bb−স্টেক ভুল দেয়
+                if got is not None and (bb is None or got < bb - 0.005):
+                    rec["balAfter"] = got
+                    rec["balEst"] = bb is not None and abs(got - (bb - amt)) > 0.02 and False
+                elif bb is not None:
+                    rec["balAfter"], rec["balEst"] = round(bb - amt, 2), True
                 else:
                     rec["balAfter"], rec["balEst"] = got, True
             else:
@@ -1087,17 +1149,22 @@ class Engine:
         finally:
             try:  # ট্রেড শেষ — অ্যাকাউন্ট আবার ডেমোতে ফেরানো (দুর্ঘটনায় রিয়েল থেকে না যায়)
                 if self.client is not None:
+                    if rec.get("mode") == "tournament":
+                        try:  # টুর্নামেন্ট থেকে সাধারণ ডেমোতে ফেরা
+                            await asyncio.wait_for(self.client.change_account("PRACTICE"), 10)
+                        except Exception:  # noqa: BLE001
+                            pass
                     self.client.set_account_mode("PRACTICE")
             except Exception:  # noqa: BLE001
                 pass
 
-    def start_trade(self, tid, symbol, direction, amount, entry, mode="demo", min_payout=0):
+    def start_trade(self, tid, symbol, direction, amount, entry, mode="demo", min_payout=0, t_id=0):
         with _lock:
             if any(t["state"] in ("pending", "open") for t in TRADES):
                 return {"ok": False, "error": "busy"}
             rec = {"tid": tid, "symbol": symbol, "dir": direction, "amount": amount, "secs": 60,
                    "entry": entry, "state": "pending", "error": "", "oid": "", "profit": None,
-                   "balBefore": None, "balAfter": None, "at": time.time(), "mode": mode, "minPayout": min_payout, "payout": None}
+                   "balBefore": None, "balAfter": None, "at": time.time(), "mode": mode, "tournId": t_id, "minPayout": min_payout, "payout": None}
             TRADES.append(rec)
             del TRADES[:-40]
         asyncio.run_coroutine_threadsafe(self._trade(rec), self.loop)
@@ -1183,6 +1250,20 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 text = ""
             return self._send(200, {"ok": True, "data": text})
+        if u.path == "/tdebug":
+            c = ENGINE.client
+            if c is None:
+                return self._send(200, {"ok": False, "error": "not_connected"})
+            items = _tourn_scan(getattr(c, "api", c), "api")
+            bal = {}
+            try:
+                ab = getattr(getattr(c, "api", None), "account_balance", None)
+                if isinstance(ab, dict):
+                    bal = {str(k): repr(v)[:60] for k, v in ab.items()}
+            except Exception:  # noqa: BLE001
+                pass
+            has = [m for m in dir(c) if re.search(r"tourn|account", m, re.I)][:30]
+            return self._send(200, {"ok": True, "found": [[p, v] for p, v in items[:25]], "balances": bal, "methods": has, "autoId": find_tournament_id(c)})
         if u.path == "/symbols":
             if S["status"] != "connected":
                 return self._send(200, {"ok": False, "error": "otc_down", "status": S["status"]})
@@ -1329,7 +1410,13 @@ class H(BaseHTTPRequestHandler):
             known = {p["symbol"] for p in S["pairs"] if p["open"] and wl_ok(p)}
             if not tid or sym not in known or d not in ("call", "put"):
                 return self._send(200, {"ok": False, "error": "bad_args"})
-            mode = "real" if str(b.get("mode", "demo")).lower() == "real" else "demo"
+            mode = str(b.get("mode", "demo")).lower()
+            mode = mode if mode in ("real", "tournament") else "demo"
+            try:
+                t_id = int(b.get("tournamentId") or 0)
+            except (TypeError, ValueError):
+                t_id = 0
+
             k = 130.0 if str(b.get("cur", "USD")).upper() == "BDT" else 1.0  # অ্যাকাউন্টের মুদ্রা BDT হলে অঙ্ক টাকায় (সীমাও সেই অনুপাতে)
             if not (0.5 * k <= amount <= (TRADE_MAX_AMOUNT_REAL if mode == "real" else TRADE_MAX_AMOUNT) * k):
                 return self._send(200, {"ok": False, "error": "bad_amount"})
@@ -1342,7 +1429,7 @@ class H(BaseHTTPRequestHandler):
                 mp = float(b.get("minPayout", 0) or 0)
             except (TypeError, ValueError):
                 mp = 0.0
-            return self._send(200, ENGINE.start_trade(tid, sym, d, amount, entry, mode, mp))
+            return self._send(200, ENGINE.start_trade(tid, sym, d, amount, entry, mode, mp, t_id))
         if u.path == "/scan_cfg":
             SCAN["on"] = bool(b.get("on"))
             try:
