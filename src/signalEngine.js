@@ -316,7 +316,7 @@ export const runSignalEngine = (candles, opts = {}) => {
 
   if (!opts.raw) {
     const age = dataAgeSec(closed, nowMs)
-    if (age > 150) return emptyResult('stale', { ageSec: Math.round(age) })
+    if (age > 100) return emptyResult('stale', { ageSec: Math.round(age) }) // একটি ক্যান্ডেল ছুটে গেলেই (≈১১৫s) পুরোনো ডেটা ধরা পড়ে
   }
 
   const X = toX(closed)
