@@ -844,7 +844,9 @@ async function otcMonitorTick() {
     connected: `✅ <b>OTC লাইভ</b> (ডেটা আসা যাচাই হয়েছে)\nQuotex (${esc(r.email)}) সংযুক্ত। খোলা OTC পেয়ার: ${esc(r.openPairs)} · রিয়েল (Quotex): ${esc(r.realOpen ?? 0)}`,
     pin_required: `🔐 <b>Quotex PIN লাগবে</b>\n${esc(r.pinPrompt || 'ইমেইলে একটি কোড গেছে')}\nকোডটি এভাবে পাঠান:\n<code>/otcpin 123456</code>`,
     disconnected: `⚠️ <b>OTC বন্ধ</b> — Quotex সংযোগ/ডেটা বন্ধ, নিজে আবার চেষ্টা করছে।\nকারণ: ${esc(r.error || '—')}\n(রিয়েল মার্কেটের সিগনাল চলছে, প্রভাব নেই)`,
-    no_credentials: '⚠️ <b>OTC:</b> Quotex লগইন তথ্য নেই।\n<code>/otclogin email password</code> পাঠান।',
+    no_credentials: /ডিসকানেক্ট/.test(r.error || '')
+      ? '🔌 <b>OTC ডিসকানেক্ট করা আছে।</b> ইমেইল ঠিকই আছে, শুধু নতুন SSID লাগবে।\n১) Quotex ডেমো খুলে লগইন থাকুন ২) "Quotex SSID" বুকমার্ক চালিয়ে টোকেন কপি ৩) Quotex ট্যাব বন্ধ করুন (লগআউট নয়) ৪) পাঠান:\n<code>/otcssid টোকেন</code>'
+      : '⚠️ <b>OTC:</b> Quotex লগইন তথ্য নেই।\n<code>/otclogin email password</code> পাঠান।',
     unreachable: '⚠️ <b>OTC ওয়ার্কার</b> সাড়া দিচ্ছে না (রিয়েল মার্কেট ঠিকঠাক চলছে)।',
   }
   if (!msgs[cur]) return
