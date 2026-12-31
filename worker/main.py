@@ -157,6 +157,10 @@ def install_login_diag():
 
 
 
+LATE_MAX = float(os.environ.get("LATE_MAX", "2.0"))  # এন্ট্রি-সময়ের পর এর বেশি দেরি হলে ট্রেড বাতিল (সেকেন্ড)
+BUY_LEAD = float(os.environ.get("BUY_LEAD", "0.3"))  # নেটওয়ার্ক-বিলম্ব পূরণে এতটুকু আগে অর্ডার পাঠানো
+
+
 def normalize(raw):
     out = []
     for c in raw or []:
@@ -180,7 +184,9 @@ def normalize(raw):
     for c in out:
         dedup[c["time"]] = c
     res = [dedup[k] for k in sorted(dedup)]
-    # Quotex চার্টের মতো ধারাবাহিক ক্যান্ডেল: পরপর মিনিটে open = আগের close (গ্যাপ নেই)
+    # আসল OHLC অপরিবর্তিত থাকে। (আগে পরপর ক্যান্ডেলে open = আগের close বসানো হতো — ডেটা বিকৃত হতো; এখন ডিফল্ট বন্ধ)
+    if os.environ.get("CONTINUOUS_OPEN") != "1":
+        return res
     for i in range(1, len(res)):
         a, b = res[i - 1], res[i]
         if b["time"] - a["time"] == 60:
@@ -1025,11 +1031,12 @@ class Engine:
                     buy_asset = ra[0]
             except Exception as e:  # noqa: BLE001
                 log.info("get_available_asset %s: %s: %s", rec["symbol"], type(e).__name__, e)
-            wait = rec["entry"] - time.time()
+            wait = rec["entry"] - time.time() - BUY_LEAD
             if wait > 0:
                 await asyncio.sleep(wait)
-            if time.time() - rec["entry"] > 5:
-                rec["state"], rec["error"] = "skipped", "late"
+            rec["buyAt"] = time.time()
+            if time.time() - rec["entry"] > LATE_MAX:
+                rec["state"], rec["error"] = "skipped", f"late {time.time() - rec['entry']:.1f}s"
                 return
             with _lock:
                 pr = next((p for p in S["pairs"] if p["symbol"] == rec["symbol"]), None)
@@ -1054,6 +1061,11 @@ class Engine:
             oid = info.get("id") if isinstance(info, dict) else None
             rec["state"], rec["oid"] = "open", str(oid) if oid else ""
             rec["openedAt"] = time.time()
+            rec["delay"] = round(rec["openedAt"] - rec["entry"], 2)  # এন্ট্রি-সময় থেকে কত সেকেন্ড পরে/আগে খুলল
+            if isinstance(info, dict):
+                for k_src, k_dst in (("openTimestamp", "qOpenTs"), ("closeTimestamp", "qCloseTs"), ("openPrice", "qOpenPrice"), ("expiration", "qExp")):
+                    if info.get(k_src) is not None:
+                        rec[k_dst] = info.get(k_src)
             if rec["balBefore"] is not None:  # বাই-এর পর ব্যালেন্স (স্টেক কাটা) — লাভ বের করার দ্বিতীয় উপায়
                 await asyncio.sleep(1.2)
                 try:
