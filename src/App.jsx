@@ -949,15 +949,15 @@ export default function App() {
                             disabled={autoBusy}
                             onChange={(e) => {
                               const v = e.target.value
-                              const m = AUTO_LIST.find((x) => x.v === v)
+                              const m = (auto.markets?.length ? auto.markets : AUTO_LIST).find((x) => x.v === v)
                               if (v) autoSet({ symbol: v, name: m ? m.n : v })
                             }}
                             style={{ display: 'block', width: '100%', marginTop: 4, padding: 10, borderRadius: 8, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 13 }}
                           >
                             {!auto.symbol && <option value="">— মার্কেট বাছুন —</option>}
-                            {AUTO_LIST.map((x) => <option key={x.v} value={x.v}>{x.n}</option>)}
+                            {(auto.markets?.length ? auto.markets : AUTO_LIST).map((x) => <option key={x.v} value={x.v}>{x.n}{x.payout != null ? ` · ${x.payout}%` : ''}{x.open === false ? ' (বন্ধ)' : ''}</option>)}
                           </select>
-                          {qxSym && qxSym !== auto.symbol && AUTO_LIST.some((x) => x.v === qxSym) && (
+                          {qxSym && qxSym !== auto.symbol && (auto.markets?.length ? auto.markets : AUTO_LIST).some((x) => x.v === qxSym) && (
                             <Btn disabled={autoBusy} onClick={() => autoSet({ symbol: qxSym, name: market.name })} style={{ marginTop: 6, padding: '6px 10px', borderRadius: 6, background: C.panel, color: C.blue, fontSize: 11, border: `1px solid ${C.border}` }}>
                               চার্টে খোলা মার্কেট ({market.name}) বাছুন
                             </Btn>
