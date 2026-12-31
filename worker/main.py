@@ -55,10 +55,19 @@ WL_OTC = "GBPNZD NZDUSD AUDNZD USDNGN USDIDR USDPKR USDBDT NZDCAD NZDJPY USDBRL 
 WL = {k for k in WL_REAL} | {k + "_OTC" for k in WL_OTC}
 
 
+# ক্রিপ্টো OTC (Quotex-এ দেখানো নাম ধরে মেলানো — সিম্বলের কোড আলাদা হতে পারে)
+CRYPTO_NAMES = {"BITCOINCASH", "BITCOIN", "ETHEREUMCLASSIC", "CHAINLINK", "SOLANA", "TONCOIN", "TRUMP", "RIPPLE", "ZCASH", "AVALANCHE", "POLKADOT", "LITECOIN", "ETHEREUM", "DASH", "COSMOS"}
+
+
+def crypto_name_ok(name, otc):
+    n = re.sub(r"\(.*?\)", "", str(name or ""))
+    return bool(otc) and re.sub(r"[^A-Za-z]", "", n).upper() in CRYPTO_NAMES
+
+
 def wl_ok(pr):
     sym = re.sub(r"_otc$", "", str(pr.get("symbol", "")), flags=re.I)
     key = re.sub(r"[^A-Za-z]", "", sym).upper() + ("_OTC" if pr.get("otc") else "")
-    return key in WL
+    return key in WL or crypto_name_ok(pr.get("name"), pr.get("otc"))
 
 
 SCAN = {"on": False, "min": 88.0, "last": 0.0, "ready": 0, "want": 0}  # সব-মার্কেট স্ক্যান (অটো-ট্রেড)
@@ -319,8 +328,30 @@ def _tourn_scan(obj, path="", depth=0, out=None, seen=None):
     return out
 
 
+def tournaments_map(client):
+    """api.account_balance.tournamentsBalances = {'981': 100, ...} → {id(int): balance}"""
+    out = {}
+    try:
+        ab = getattr(getattr(client, "api", None), "account_balance", None)
+        tb = ab.get("tournamentsBalances") if isinstance(ab, dict) else getattr(ab, "tournamentsBalances", None)
+        if isinstance(tb, dict):
+            for k, v in tb.items():
+                if str(k).isdigit():
+                    try:
+                        out[int(k)] = float(v)
+                    except Exception:  # noqa: BLE001
+                        out[int(k)] = None
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def find_tournament_id(client):
-    """লাইব্রেরির ডেটায় টুর্নামেন্টের সংখ্যাসূচক আইডি থাকলে সেটা (অনুমানভিত্তিক খোঁজা — নিশ্চিত নয়)।"""
+    """টুর্নামেন্ট ID: tournamentsBalances-এর সবচেয়ে নতুন (সবচেয়ে বড়) ID — Free Friday প্রতি সপ্তাহে নতুন ID পায়।
+    ভুল হলে ইউজার বটে বাটন থেকে নিজে বেছে নিতে পারে।"""
+    tm = tournaments_map(client)
+    if tm:
+        return max(tm)
     try:
         for path, val in _tourn_scan(getattr(client, "api", client), "api"):
             v = val.strip("'\" ")
@@ -925,26 +956,28 @@ class Engine:
                 SCAN["on"] = False
                 continue
             with _lock:
-                want = [p["symbol"] for p in S["pairs"] if p["open"] and wl_ok(p) and (p.get("payout") or 0) >= SCAN["min"]]
+                want = [p["symbol"] for p in S["pairs"] if p["open"] and wl_ok(p) and (p.get("payout") or 0) >= SCAN["min"]]  # তালিকার খোলা মার্কেট, পেআউট ≥ সীমা (ডিফল্ট ৮৮%) — কম পেআউট স্ক্যানই হয় না
             now = time.time()
             ready = 0
-            todo = None
+            todos = []
             for sym in want:
                 st = self.live_state.get(sym)
                 if st is not None and st["ready"]:
                     st["used"] = now
                     ready += 1
-                elif todo is None and fail.get(sym, 0) < now:
-                    todo = sym
+                elif len(todos) < 3 and fail.get(sym, 0) < now:
+                    todos.append(sym)
             SCAN["ready"], SCAN["want"] = ready, len(want)
-            if todo is not None:
-                try:
-                    await asyncio.wait_for(self._touch(todo, backfill=False), 30)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    fail[todo] = time.time() + 120
-                    log.info("scan warm %s failed: %s: %s", todo, type(e).__name__, e)
+            if todos:
+                async def _warm(sym):
+                    try:
+                        await asyncio.wait_for(self._touch(sym, backfill=False), 30)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        fail[sym] = time.time() + 60
+                        log.info("scan warm %s failed: %s: %s", sym, type(e).__name__, e)
+                await asyncio.gather(*[_warm(x) for x in todos])  # ৩টি একসাথে — ৪১টি মার্কেট দ্রুত গরম হয়
                 continue
             # সব গরম — ৫ মিনিটের বেশি পুরোনো ইতিহাস একটা একটা করে নতুন করে আনা
             for sym in want:
@@ -1024,6 +1057,9 @@ class Engine:
                 rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 4))
             except Exception:  # noqa: BLE001
                 rec["balBefore"] = None
+            if rec["balBefore"] is not None and rec["amount"] > rec["balBefore"] + 1e-9:
+                rec["state"], rec["error"] = "failed", f"insufficient_balance — ব্যালেন্স {rec['balBefore']:g} < ট্রেড {rec['amount']:g}"
+                return
             buy_asset = rec["symbol"]
             try:  # লাইব্রেরির নিজস্ব অ্যাসেট-নাম/কোড ম্যাপিং ঠিক করে নেওয়া (ডকে এভাবেই বলা আছে)
                 ra = await asyncio.wait_for(c.get_available_asset(rec["symbol"], force_open=False), 4)
@@ -1050,6 +1086,9 @@ class Engine:
                 return
             try:
                 ok, info = await asyncio.wait_for(c.buy(rec["amount"], buy_asset, rec["dir"], rec["secs"]), 20)
+            except asyncio.TimeoutError:
+                rec["state"], rec["error"] = "failed", "buy_timeout — Quotex সাড়া দেয়নি (ব্যালেন্স কম / অ্যাকাউন্ট বা মার্কেট সমস্যা হতে পারে)"
+                return
             except TypeError:
                 # লাইব্রেরির ভেতরের ডেটা তখনো আসেনি — ইন্সট্রুমেন্ট নতুন করে এনে একবার আবার
                 await asyncio.wait_for(c.get_instruments(), 10)
@@ -1275,7 +1314,9 @@ class H(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
             has = [m for m in dir(c) if re.search(r"tourn|account", m, re.I)][:30]
-            return self._send(200, {"ok": True, "found": [[p, v] for p, v in items[:25]], "balances": bal, "methods": has, "autoId": find_tournament_id(c)})
+            tm = tournaments_map(c)
+            return self._send(200, {"ok": True, "found": [[p, v] for p, v in items[:25]], "balances": bal, "methods": has, "autoId": find_tournament_id(c),
+                                    "tournaments": [[k, tm[k]] for k in sorted(tm, reverse=True)[:12]]})
         if u.path == "/symbols":
             if S["status"] != "connected":
                 return self._send(200, {"ok": False, "error": "otc_down", "status": S["status"]})
