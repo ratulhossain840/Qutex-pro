@@ -325,6 +325,101 @@ function patFactor(L, name) {
   return wr < 0.42 ? 0 : wr < 0.5 ? 0.5 : wr > 0.62 ? 1.3 : 1
 }
 
+
+// ── ব্যবহারকারীর বই থেকে ৫০টি রঙ-ক্রম প্যাটার্ন (G=সবুজ, R=লাল; U=পরের ক্যান্ডেল UP/CALL, D=DOWN/PUT) ──
+// নিয়ম: সবচেয়ে লম্বা মিলে যাওয়া ক্রম প্রাধান্য পায়; একই ক্রমে বিপরীত দিক (P09/P16) = দ্বন্দ্ব → কোনো ভোট নয়;
+// একই ক্রম+দিকের পুনরাবৃত্তি (P07=P12, P27=P31, P03=P32, P05=P08, P18=P26) এক প্যাটার্ন ধরা হয়; ডোজি থাকলে মেলে না।
+const BOOK_RAW = `P01 RRRGRG D|P02 GGRGRG U|P03 GRRR U|P04 RGGGR D|P05 RGGG D|P06 GGGRG D|P07 RGRR U|P08 RGGG D|P09 GGGR D|P10 GGRR U|P11 GGG D|P12 RGRR U|P13 RRR U|P14 RRGGGR D|P15 GRRGR U|P16 GGGR U|P17 RRGG U|P18 RRRRG U|P19 RRRR U|P20 RRRG D|P21 RGGGGR D big|P22 RRRGRR U|P23 GGRG D|P24 GGR U|P25 GRGGRR U|P26 RRRRG U|P27 RRGR U|P28 GRRRGR U|P29 RGGRRGRR U|P30 GRRGGR D|P31 RRGR U|P32 GRRR U|P33 GGGGR D|P34 RRRGG U|P35 GRGRG D|P36 RGRGR U|P37 GGGG U|P38 RRRRR U|P39 GRRGG U|P40 RGGRG D|P41 GRGGR D|P42 RRGRR U|P43 GGRRG D|P44 RGGGG U|P45 GGRGG U|P46 RRGGRR U|P47 GRRRR U|P48 RGRRG D|P49 GGGRR U|P50 RRRGR D`
+export const BOOK = (() => {
+  const m = new Map()
+  for (const it of BOOK_RAW.split('|')) {
+    const [id, seq, d, big] = it.split(' ')
+    const k = seq + (big ? '*' : '')
+    const e = m.get(k) || { seq, big: !!big, ids: [], dirs: new Set() }
+    e.ids.push(id); e.dirs.add(d)
+    m.set(k, e)
+  }
+  const list = [], conflicts = [], dups = []
+  for (const e of m.values()) {
+    if (e.dirs.size > 1) { conflicts.push(e); continue }
+    if (e.ids.length > 1) dups.push(e)
+    list.push({ seq: e.seq, big: e.big, dir: [...e.dirs][0] === 'U' ? 1 : -1, ids: e.ids })
+  }
+  return { list, conflicts, dups, confSeq: conflicts.map((e) => e.seq) }
+})()
+
+// ক্যান্ডেল-রঙ: সবুজ=G, লাল=R, ডোজি=D। forming=true হলে শেষ (চলমান) ক্যান্ডেল শুধু তখনই গণ্য যখন তার বডি যথেষ্ট বড়
+// (≥০.৪ ATR — ±০.৩৫ ATR নড়লেও রঙ বদলায় না); নইলে শেষ ক্যান্ডেল বাদ দিয়ে ক্রম মেলানো হয় না (সংকেত দেওয়া হয় না)।
+export function bookMatch(A, atr, forming, endIdx) {
+  const n = endIdx ?? A.c.length
+  const colAt = (i) => (A.c[i] > A.o[i] ? 'G' : A.c[i] < A.o[i] ? 'R' : 'D')
+  let end = n
+  if (forming) {
+    if (!(atr > 0) || Math.abs(A.c[n - 1] - A.o[n - 1]) < 0.4 * atr) return { dir: 0, reason: 'forming_unclear' }
+  }
+  const K = Math.min(10, end)
+  let s = ''
+  for (let i = end - K; i < end; i++) s += colAt(i)
+  const hits = []
+  for (const b of BOOK.list) {
+    if (!s.endsWith(b.seq)) continue
+    if (b.big) { // P21: প্রথম ও শেষ ক্যান্ডেল বড়
+      const L = b.seq.length
+      const bd = (i) => Math.abs(A.c[i] - A.o[i])
+      if (!(atr > 0) || bd(end - L) < 0.9 * atr || bd(end - 1) < 0.9 * atr) continue
+    }
+    hits.push(b)
+  }
+  // দ্বন্দ্বযুক্ত ক্রম (যেমন GGGR: P09 বনাম P16) মিললে সেই লাইনে কোনো ভোট নয়
+  const confHit = BOOK.confSeq.filter((q) => s.endsWith(q)).sort((a, b) => b.length - a.length)[0]
+  if (!hits.length) return { dir: 0, reason: confHit ? 'conflict' : 'none', tail: s }
+  const maxL = Math.max(...hits.map((h) => h.seq.length))
+  if (confHit && confHit.length >= maxL) return { dir: 0, reason: 'conflict', tail: s }
+  const top = hits.filter((h) => h.seq.length === maxL)
+  const dirs = new Set(top.map((h) => h.dir))
+  if (dirs.size > 1) return { dir: 0, reason: 'conflict', tail: s }
+  return { dir: top[0].dir, ids: top.flatMap((h) => h.ids), seq: top[0].seq, tail: s }
+}
+
+// ── প্যাটার্ন ল্যাব: আসল Quotex ডেটা থেকে প্রতিটি প্যাটার্নের আসল জিত-হার বের করা ──
+// প্রতিটি বন্ধ ক্যান্ডেল-অবস্থানে দেখা হয় কোন বই-প্যাটার্ন মিলেছিল; পরের ক্যান্ডেল কী হলো তা গুনে রাখা হয়।
+// ঘর = ক্রম | শেষ ক্যান্ডেলের সাইজ (S<0.5, M, L>1.2 ATR) + ট্রেন্ডের সাথে সম্পর্ক (W=একদিকে, A=বিপরীত, F=সমতল)
+export function labFeatures(A, end, dir) {
+  const atr = atrAt(A.h, A.l, A.c, 14, end)
+  const b = atr > 0 ? Math.abs(A.c[end - 1] - A.o[end - 1]) / atr : 0
+  const size = b < 0.5 ? 'S' : b < 1.2 ? 'M' : 'L'
+  const d = atr > 0 ? drift(A.c.slice(0, end), 20, atr) : 0
+  const tr = Math.abs(d) < 0.7 ? 'F' : sgn(d) === dir ? 'W' : 'A'
+  return size + tr
+}
+export function labScan(A, lastT, cells) {
+  const n = A.c.length
+  let newLast = lastT || 0
+  for (let e = 40; e < n; e++) {
+    if (A.t[e] <= (lastT || 0)) continue
+    newLast = Math.max(newLast, A.t[e])
+    const atr = atrAt(A.h, A.l, A.c, 14, e)
+    if (!(atr > 0)) continue
+    const m = bookMatch(A, atr, false, e)
+    if (!m.dir) continue
+    const out = A.c[e] > A.o[e] ? 1 : A.c[e] < A.o[e] ? -1 : 0
+    if (!out) continue
+    const key = `${m.seq}|${labFeatures(A, e, m.dir)}`
+    const c = (cells[key] ||= { w: 0, l: 0 })
+    if (out === m.dir) c.w++; else c.l++
+  }
+  return newLast
+}
+export const LAB_MIN_N = 300
+export function labVerdict(cell) {
+  if (!cell || cell.w + cell.l < 30) return { st: 'new', w: 0.4, n: cell ? cell.w + cell.l : 0 }
+  const n = cell.w + cell.l, wr = cell.w / n, z = (cell.w - n / 2) / (0.5 * Math.sqrt(n))
+  if (n < LAB_MIN_N) return { st: 'weak', w: 0.4, n, wr, z }
+  if (z >= 3 && wr >= 0.54) return { st: 'good', w: 1.4, n, wr, z }
+  if (z <= -3) return { st: 'inverse', w: 0, n, wr, z }
+  return { st: 'flat', w: 0.2, n, wr, z }
+}
+
 // ── মূল মূল্যায়ন ───────────────────────────────────
 // res: ইঞ্জিনের ফল; sp: fpSupport; opts: { minScore, learn, stab: (candles)=>result, perturbed }
 export function evaluate(candles, res, sp, opts = {}) {
@@ -335,6 +430,17 @@ export function evaluate(candles, res, sp, opts = {}) {
   const tr = trends(A)
   const rg = regimeOf(A)
   const pats = detectPatterns(A, { atr })
+  // বইয়ের ৫০ প্যাটার্ন — শুধু সমর্থন/বিরোধী ভোট (একা ট্রেড তৈরি করে না)
+  let book = null
+  try {
+    book = bookMatch(A, atr, !!opts.forming)
+    if (book.dir) {
+      const key = `${book.seq}|${labFeatures(A, n, book.dir)}`
+      const v = labVerdict(opts.lab?.[key])
+      book.lab = v
+      if (v.w > 0) pats.push({ n: `বই ${book.ids[0]} (${book.seq.replace(/G/g, '🟢').replace(/R/g, '🔴')}→${book.dir > 0 ? 'UP' : 'DOWN'}) [${key.split('|')[1]}${v.st === 'good' ? ' ✔' : ''}]`, d: book.dir, w: v.w, g: 'book' })
+    }
+  } catch { book = null }
   const pts = []
   let score = 50
   const veto = []
@@ -419,7 +525,7 @@ export function evaluate(candles, res, sp, opts = {}) {
     regime: rg.type, er: rg.er, atrRatio: rg.ratio, rsi: Math.round(rsi), mom: +mom.toFixed(2),
     pats: { support: supNames, oppose: oppNames }, stab,
     lastCandles: A.c.slice(-8).map((x, i) => [+(A.o[n - 8 + i]).toFixed(6), +(A.h[n - 8 + i]).toFixed(6), +(A.l[n - 8 + i]).toFixed(6), +x.toFixed(6)]),
-    atr: +atr.toFixed(6),
+    atr: +atr.toFixed(6), book: book ? { dir: book.dir, ids: book.ids || null, reason: book.reason || null } : null,
   }
 }
 
