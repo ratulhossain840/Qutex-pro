@@ -16,9 +16,37 @@ export function geminiKeys() {
   for (const k of raw.split(/[\s,;]+/)) if (k.length >= 20 && !out.includes(k)) out.push(k)
   return out.slice(0, 4)
 }
-const MODELS = (env.GEMINI_MODELS || 'gemini-flash-lite-latest,gemini-flash-latest,gemini-2.5-flash').split(',').map((s) => s.trim()).filter(Boolean)
-const HEDGE_MS = Number(env.GEMINI_HEDGE_MS) || 1100
-export const BUDGET_MS = Number(env.GEMINI_BUDGET_MS) || 2400
+// মডেল তালিকা: নিজে নিজে খুঁজে নেয় (পুরোনো মডেল বন্ধ হলেও সমস্যা নেই)। env GEMINI_MODELS দিলে সেটাই।
+// ফলব্যাক (ডিসেম্বর ২০২৬-এ চালু): 3.5 Flash-Lite (সবচেয়ে দ্রুত), 3.6 Flash, 2.5 Flash-Lite
+let MODELS = (env.GEMINI_MODELS || 'gemini-3.5-flash-lite,gemini-3.6-flash,gemini-2.5-flash-lite').split(',').map((s) => s.trim()).filter(Boolean)
+let modelsAt = 0
+const verOf = (n) => { const m = /gemini-(\d+)(?:\.(\d+))?/.exec(n); return m ? Number(m[1]) + Number(m[2] || 0) / 100 : 0 }
+export async function discoverModels() {
+  if (env.GEMINI_MODELS) return
+  const k = geminiKeys()[0]
+  if (!k || Date.now() - modelsAt < 6 * 3600e3) return
+  modelsAt = Date.now()
+  try {
+    const r = await fetch(`${API}/models?pageSize=200`, { headers: { 'x-goog-api-key': k }, signal: AbortSignal.timeout(6000) })
+    if (!r.ok) return
+    const j = await r.json()
+    const ok = (j.models || [])
+      .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter((n) => /^gemini-\d/.test(n) && /flash/.test(n) && !/image|tts|live|audio|embedding|robot|computer|omni|native|preview|exp|thinking|\d{3}$|latest/.test(n))
+    if (!ok.length) return
+    // দ্রুত আগে: flash-lite, তারপর flash; একই শ্রেণিতে নতুন সংস্করণ আগে
+    const rank = (n) => (/lite/.test(n) ? 0 : 1)
+    ok.sort((a, b) => rank(a) - rank(b) || verOf(b) - verOf(a))
+    const lite = ok.filter((n) => rank(n) === 0).slice(0, 2)
+    const full = ok.filter((n) => rank(n) === 1).slice(0, 1)
+    const pick = [...lite.slice(0, 1), ...full, ...lite.slice(1)].filter(Boolean)
+    if (pick.length) { MODELS = pick; console.log('Gemini মডেল:', pick.join(', ')) }
+  } catch { /* ফলব্যাক তালিকাই চলবে */ }
+}
+export const modelList = () => MODELS.slice()
+const HEDGE_MS = Number(env.GEMINI_HEDGE_MS) || 1800
+export const BUDGET_MS = Number(env.GEMINI_BUDGET_MS) || 3000
 
 const cool = new Map() // 'key|model' বা 'key' → মেয়াদ
 const noThink = new Set()
@@ -33,7 +61,7 @@ const SYSTEM = `তুমি একজন কঠোর বাইনারি-অ
 2. স্পাইক/ডেড/চপি মার্কেটে সন্দেহ থাকলে SKIP।
 3. ইঞ্জিনের দিক আর প্যাটার্ন/ট্রেন্ড/ফুটপ্রিন্ট পরস্পর বিরোধী হলে SKIP।
 4. শেষ ক্যান্ডেলের পরে পরের ক্যান্ডেলের শুরুতে এন্ট্রি — যুক্তি শুধু পরের ১ মিনিটের দিক নিয়ে।
-5. নিশ্চিত না হলে SKIP। অনুমান করে ট্রেড নয়।
+5. স্থানীয় ফিল্টার (স্কোর) আগেই পাস করেছে। শুধু স্পষ্ট নিয়ম-ভঙ্গ বা স্পষ্ট বিরোধ থাকলে SKIP; "চপি", "নিশ্চিত নই" বা গ্রেড একা SKIP-এর কারণ নয়। কোনো বিরোধ না থাকলে TRADE।
 শুধু JSON দাও: {"verdict":"TRADE"|"SKIP","direction":"CALL"|"PUT","confidence":0-100,"reason":"বাংলায় সর্বোচ্চ ২৫ শব্দ"}`
 
 function parseJson(txt) {
@@ -54,7 +82,7 @@ async function callOnce(key, model, body, ms, outer) {
     if (!noThink.has(model)) gc.thinkingConfig = { thinkingBudget: 0 }
     const r = await fetch(`${API}/models/${model}:generateContent`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ ...body, generationConfig: gc }), signal: ctrl.signal,
+      body: JSON.stringify({ systemInstruction: body.systemInstruction, contents: body.contents, generationConfig: gc }), signal: ctrl.signal,
     })
     if (r.status === 400 && !noThink.has(model)) { noThink.add(model); return callOnce(key, model, body, ms, outer) }
     if (!r.ok) {
@@ -62,6 +90,11 @@ async function callOnce(key, model, body, ms, outer) {
       if (r.status === 429) setCool(`${kid}|${model}`, 60e3)
       else if (r.status === 401 || r.status === 403) setCool(kid, 10 * 60e3)
       else if (r.status === 404) setCool(`M|${model}`, 30 * 60e3)
+      else if ((r.status === 503 || r.status === 500) && !body._retried) { // সাময়িক ব্যস্ততা — একবার ০.৩ সেকেন্ড পরে একই মডেলে
+        await new Promise((x) => setTimeout(x, 300))
+        return callOnce(key, model, { ...body, _retried: true }, ms, outer)
+      }
+      else if (r.status === 503) setCool(`${kid}|${model}`, 20e3)
       throw new Error('http' + r.status)
     }
     const j = await r.json()
@@ -74,6 +107,7 @@ async function callOnce(key, model, body, ms, outer) {
 
 // hedged: ১ম কল HEDGE_MS-এ না ফিরলে পরেরটি সমান্তরালে; যে আগে বৈধ উত্তর দেয় সে-ই
 async function hedged(body, budget = BUDGET_MS) {
+  discoverModels()
   const keys = geminiKeys()
   if (!keys.length) return { err: 'no_keys' }
   const combos = []
@@ -107,7 +141,7 @@ export async function reviewSignal(ctx, budget = BUDGET_MS) {
   const body = {
     systemInstruction: { parts: [{ text: SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify(ctx) }] }],
-    generationConfig: { temperature: 0.1, maxOutputTokens: 260, responseMimeType: 'application/json' },
+    generationConfig: { maxOutputTokens: 260, responseMimeType: 'application/json' },
   }
   const r = await hedged(body, budget)
   if (r.err) { lastStat.fail++; lastStat.lastErr = r.err; return { ok: false, err: r.err } }
@@ -123,7 +157,7 @@ export async function explainResult(ctx) {
   const body = {
     systemInstruction: { parts: [{ text: 'তুমি ট্রেড-বিশ্লেষক। একটি ১-মিনিটের ট্রেডের তথ্য ও ফল (win/loss) দেওয়া হবে। সম্ভাব্য কারণ বাংলায় ১–২ বাক্যে বলো (সর্বোচ্চ ৪০ শব্দ), যেমন ট্রেন্ডের বিপরীত, প্যাটার্ন ব্যর্থ, স্পাইক, ফুটপ্রিন্ট ভুল ইত্যাদি। এটা অনুমান — নিশ্চিত করে বোলো না। JSON: {"reason":"..."}' }] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify(ctx) }] }],
-    generationConfig: { temperature: 0.2, maxOutputTokens: 200, responseMimeType: 'application/json' },
+    generationConfig: { maxOutputTokens: 200, responseMimeType: 'application/json' },
   }
   const r = await hedged(body, 8000)
   return r.err ? null : String(r.o.reason || '').slice(0, 300) || null
@@ -133,5 +167,6 @@ export async function explainResult(ctx) {
 export function warm() {
   const k = geminiKeys()[0]
   if (!k) return
+  discoverModels()
   fetch(`${API}/models?pageSize=1`, { headers: { 'x-goog-api-key': k }, signal: AbortSignal.timeout(4000) }).catch(() => {})
 }
