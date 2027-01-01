@@ -38,9 +38,9 @@ export async function discoverModels() {
     // দ্রুত আগে: flash-lite, তারপর flash; একই শ্রেণিতে নতুন সংস্করণ আগে
     const rank = (n) => (/lite/.test(n) ? 0 : 1)
     ok.sort((a, b) => rank(a) - rank(b) || verOf(b) - verOf(a))
-    const lite = ok.filter((n) => rank(n) === 0).slice(0, 2)
+    const lite = ok.filter((n) => rank(n) === 0).slice(0, 3)
     const full = ok.filter((n) => rank(n) === 1).slice(0, 1)
-    const pick = [...lite.slice(0, 1), ...full, ...lite.slice(1)].filter(Boolean)
+    const pick = [...lite, ...full].filter(Boolean)
     if (pick.length) { MODELS = pick; console.log('Gemini মডেল:', pick.join(', ')) }
   } catch { /* ফলব্যাক তালিকাই চলবে */ }
 }
@@ -50,6 +50,9 @@ export const BUDGET_MS = Number(env.GEMINI_BUDGET_MS) || 3000
 
 const cool = new Map() // 'key|model' বা 'key' → মেয়াদ
 const noThink = new Set()
+const lat = new Map() // মডেল → গড় সাড়া (ms); ছোট = আগে
+const noteLat = (m, ms) => lat.set(m, lat.has(m) ? Math.round(lat.get(m) * 0.7 + ms * 0.3) : ms)
+const byLat = () => MODELS.slice().sort((a, b) => (lat.get(a) ?? 1500) - (lat.get(b) ?? 1500))
 let rr = 0
 const isCool = (id) => (cool.get(id) || 0) > Date.now()
 const setCool = (id, ms) => cool.set(id, Date.now() + ms)
@@ -87,18 +90,19 @@ async function callOnce(key, model, body, ms, outer) {
     if (r.status === 400 && !noThink.has(model)) { noThink.add(model); return callOnce(key, model, body, ms, outer) }
     if (!r.ok) {
       const kid = key.slice(-6)
-      if (r.status === 429) setCool(`${kid}|${model}`, 60e3)
-      else if (r.status === 401) setCool(kid, 10 * 60e3)
-      else if (r.status === 403) setCool(`${kid}|${model}`, 5 * 60e3) // শুধু এই key+মডেল জোড়া; অন্য মডেলে চেষ্টা চলবে
+      let why = ''
+      try { const ej = await r.json(); why = String(ej?.error?.message || ej?.error?.status || '').replace(/\s+/g, ' ').slice(0, 140) } catch { /* নেই */ }
+      lastStat.detail = `${kid}·${model}: http${r.status} ${why}`.trim()
+      const hard403 = /free tier|not available|billing|disabled|leaked|suspended/i.test(why)
+      if (r.status === 429) setCool(`${kid}|${model}`, /quota|billing/i.test(why) ? 15 * 60e3 : 60e3) // কোটা শেষ হলে দীর্ঘ বিরতি, সাময়িক হলে ১ মিনিট
+      else if (r.status === 401) setCool(kid, 30 * 60e3)
+      else if (r.status === 403) setCool(hard403 ? kid : `${kid}|${model}`, hard403 ? 60 * 60e3 : 5 * 60e3) // প্রজেক্ট/key সমস্যা হলে পুরো key ১ ঘণ্টা বাদ
       else if (r.status === 404) setCool(`M|${model}`, 30 * 60e3)
       else if ((r.status === 503 || r.status === 500) && !body._retried) { // সাময়িক ব্যস্ততা — একবার ০.৩ সেকেন্ড পরে একই মডেলে
         await new Promise((x) => setTimeout(x, 300))
         return callOnce(key, model, { ...body, _retried: true }, ms, outer)
       }
       else if (r.status === 503) setCool(`${kid}|${model}`, 20e3)
-      let why = ''
-      try { const ej = await r.json(); why = String(ej?.error?.message || ej?.error?.status || '').replace(/\s+/g, ' ').slice(0, 140) } catch { /* নেই */ }
-      lastStat.detail = `${kid}·${model}: http${r.status} ${why}`.trim()
       throw new Error('http' + r.status)
     }
     const j = await r.json()
@@ -115,25 +119,32 @@ async function hedged(body, budget = BUDGET_MS) {
   const keys = geminiKeys()
   if (!keys.length) return { err: 'no_keys' }
   const combos = []
-  for (let i = 0; i < keys.length; i++) for (const m of MODELS) {
+  const order = byLat()
+  const coolCombo = (k, m) => isCool(k.slice(-6)) || isCool(`${k.slice(-6)}|${m}`) || isCool(`M|${m}`)
+  for (const m of order) for (let i = 0; i < keys.length; i++) {
     const k = keys[(i + rr) % keys.length]
-    if (isCool(k.slice(-6)) || isCool(`${k.slice(-6)}|${m}`) || isCool(`M|${m}`)) continue
-    combos.push([k, m])
+    if (!coolCombo(k, m)) combos.push([k, m])
   }
   rr++
   if (!combos.length) return { err: 'all_cooldown' }
   const t0 = Date.now()
   const outer = new AbortController()
   return new Promise((resolve) => {
-    let done = false, started = 0, failed = 0, lastErr = ''
+    let done = false, idx = 0, launched = 0, failed = 0, lastErr = ''
     const finish = (v) => { if (done) return; done = true; clearTimeout(hedge); clearTimeout(hard); outer.abort(); resolve(v) }
     const hard = setTimeout(() => finish({ err: 'timeout' }), budget)
+    const nextCombo = () => { while (idx < combos.length && coolCombo(combos[idx][0], combos[idx][1])) idx++; return idx < combos.length ? combos[idx++] : null }
     const launch = () => {
-      if (done || started >= Math.min(3, combos.length)) return
-      const [k, m] = combos[started++]
+      if (done) return
+      if (launched >= 3) return
+      const c = nextCombo()
+      if (!c) { if (launched === 0 || failed >= launched) finish({ err: lastErr || 'all_cooldown' }); return }
+      launched++
+      const [k, m] = c
       callOnce(k, m, body, Math.max(400, budget - (Date.now() - t0)), outer.signal)
-        .then((r) => finish({ ...r, ms: Date.now() - t0 }))
-        .catch((e) => { lastErr = e?.message || 'err'; failed++; if (started < Math.min(3, combos.length)) launch(); else if (failed >= started) finish({ err: lastErr }) })
+        .then((r) => { noteLat(r.model, Date.now() - t0); finish({ ...r, ms: Date.now() - t0 }) })
+        .catch((e) => { lastErr = e?.message || 'err'; failed++; if (!done) { if (launched < 3) launch(); if (failed >= launched && (launched >= 3 || idx >= combos.length)) finish({ err: lastErr }) } })
+      clearTimeout(hedge)
       hedge = setTimeout(launch, HEDGE_MS)
     }
     let hedge = null
@@ -186,7 +197,7 @@ export async function diag() {
     const t0 = Date.now()
     try {
       const r = await fetch(`${API}/models/${m}:generateContent`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': k }, body: JSON.stringify(body), signal: AbortSignal.timeout(7000) })
-      if (r.ok) { out.push([i, m, `✅ ${Date.now() - t0}ms`]); return }
+      if (r.ok) { const ms = Date.now() - t0; noteLat(m, ms); out.push([i, m, `✅ ${ms}ms`]); return }
       let why = ''
       try { const ej = await r.json(); why = String(ej?.error?.message || '').replace(/\s+/g, ' ').slice(0, 90) } catch { /* নেই */ }
       out.push([i, m, `❌ http${r.status} ${why}`])
