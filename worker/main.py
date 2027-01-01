@@ -349,6 +349,56 @@ def install_tid_patch(c):
     api._tid_patched = True
 
 
+CLOSES = {}  # অর্ডার ID → Quotex-এর "deals" (ট্রেড-বন্ধ) বার্তা, নিজস্ব ট্যাপ থেকে
+
+
+def _tap_message(msg):
+    """WS বার্তায় "deals" (ট্রেড শেষ) থাকলে নিজের কাছে রাখি — লাইব্রেরি বুঝতে না পারলেও (যেমন টুর্নামেন্ট) ফল ধরা যায়।"""
+    try:
+        s = msg.decode("utf-8", "ignore") if isinstance(msg, (bytes, bytearray)) else str(msg)
+        if '"deals"' not in s:
+            return
+        j = None
+        for cand in (s[1:], s):
+            try:
+                j = json.loads(cand)
+                break
+            except Exception:  # noqa: BLE001
+                pass
+        if isinstance(j, dict) and j.get("deals"):
+            for d in j["deals"]:
+                if isinstance(d, dict):
+                    CLOSES[str(d.get("id"))] = {"profit": j.get("profit"), "deal": d}
+            log.info("deals বার্তা: %s", s[:700])
+            while len(CLOSES) > 60:
+                CLOSES.pop(next(iter(CLOSES)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def install_tap(c):
+    api = getattr(c, "api", None)
+    wc = getattr(api, "websocket_client", None)
+    wss = getattr(wc, "wss", None)
+    if wss is None or getattr(wss, "_tapped", False):
+        return
+    om = wss.on_message
+
+    def tap(ws, msg, _om=om):
+        _tap_message(msg)
+        return _om(ws, msg)
+    wss.on_message = tap
+    wss._tapped = True
+
+
+async def read_bal(c, rec, t=4):
+    """চলতি মোডের ব্যালেন্স: টুর্নামেন্টে tournamentsBalances থেকে, নইলে লাইব্রেরি থেকে।"""
+    if rec.get("mode") == "tournament":
+        v = tournaments_map(c).get(int(rec.get("tournId") or 0))
+        return None if v is None else float(v)
+    return float(await asyncio.wait_for(c.get_balance(), t))
+
+
 def tournaments_map(client):
     """api.account_balance.tournamentsBalances = {'981': 100, ...} → {id(int): balance}"""
     out = {}
@@ -1081,11 +1131,12 @@ class Engine:
             else:
                 c.set_account_mode("REAL" if rec.get("mode") == "real" else "PRACTICE")
             patch_profile(c)
+            install_tap(c)
             try:
                 if rec.get("mode") == "tournament":  # টুর্নামেন্টের ব্যালেন্স আলাদা জায়গায় থাকে
                     rec["balBefore"] = tournaments_map(c).get(int(tid_use))
                 else:
-                    rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 4))
+                    rec["balBefore"] = await read_bal(c, rec, 4)
             except Exception:  # noqa: BLE001
                 rec["balBefore"] = None
             if rec["balBefore"] is not None and rec["amount"] > rec["balBefore"] + 1e-9:
@@ -1139,26 +1190,56 @@ class Engine:
             if rec["balBefore"] is not None:  # বাই-এর পর ব্যালেন্স (স্টেক কাটা) — লাভ বের করার দ্বিতীয় উপায়
                 await asyncio.sleep(1.2)
                 try:
-                    rec["balOpen"] = float(await asyncio.wait_for(c.get_balance(), 3))
+                    rec["balOpen"] = await read_bal(c, rec, 3)
                 except Exception:  # noqa: BLE001
                     rec["balOpen"] = None
             if not oid:
                 rec["state"], rec["error"] = "unknown", "no_order_id"
                 return
-            res = await asyncio.wait_for(c.check_win(oid), rec["secs"] + 45)
-            win, profit = None, None
-            if isinstance(res, (tuple, list)) and res:
-                a = res[0]
-                win = (a is True) or (str(a).lower() == "win")
-                if len(res) > 1:
+            # ফল ধরা: লাইব্রেরির listinfodata, নিজস্ব WS-ট্যাপ, আর ব্যালেন্স — যেটা আগে নির্ভরযোগ্য উত্তর দেয়
+            bb0 = rec["balBefore"]
+            amt0 = float(rec["amount"])
+            close_at = rec["openedAt"] + rec["secs"]
+            win, profit, src, draw_hint = None, None, "", False
+            while time.time() < close_at + 75:
+                try:
+                    d = c.api.listinfodata.get(oid)
+                except Exception:  # noqa: BLE001
+                    d = None
+                if d and d.get("game_state") == 1:
+                    win, src = bool(d.get("win")), "lib"
                     try:
-                        profit = float(res[1])
+                        c.api.listinfodata.delete(oid)
                     except Exception:  # noqa: BLE001
-                        profit = None
-            elif isinstance(res, bool):
-                win = res
+                        pass
+                    break
+                cd = CLOSES.get(str(oid))
+                if cd is not None:
+                    try:
+                        win, src = float(cd.get("profit") or 0) > 0, "ws"
+                    except Exception:  # noqa: BLE001
+                        win, src = False, "ws"
+                    break
+                if bb0 is not None and time.time() > close_at + 15:  # লাইব্রেরি/WS চুপ — ব্যালেন্স দেখে অনুমান
+                    try:
+                        v = await read_bal(c, rec, 3)
+                    except Exception:  # noqa: BLE001
+                        v = None
+                    if v is not None:
+                        base = bb0 - amt0  # স্টেক কাটার পরের ব্যালেন্স
+                        if v > base + amt0 + 0.01:
+                            win, src = True, "bal"
+                            break
+                        if abs(v - (base + amt0)) <= 0.02:
+                            win, src, draw_hint = False, "bal", True
+                            break
+                        if time.time() > close_at + 30 and v <= base + 0.02:
+                            win, src = False, "bal"
+                            break
+                await asyncio.sleep(0.5)
+            rec["resSrc"] = src
             if win is None:
-                rec["state"], rec["error"] = "unknown", "no_result"
+                rec["state"], rec["error"] = "unknown", "no_result — ট্রেড খুলেছিল, কিন্তু ফল ধরা যায়নি (Quotex-এ নিজে দেখুন)"
                 return
             # ব্যালেন্স আপডেট হতে একটু দেরি হয় (জিতলে স্টেক+লাভ পরে জমা পড়ে) — স্থির হওয়া পর্যন্ত অপেক্ষা
             bb = rec["balBefore"]
@@ -1167,7 +1248,7 @@ class Engine:
             got = None
             for _ in range(8):
                 try:
-                    v = float(await asyncio.wait_for(c.get_balance(), 8))
+                    v = await read_bal(c, rec, 8)
                 except Exception:  # noqa: BLE001
                     v = None
                 if v is not None:
@@ -1177,8 +1258,11 @@ class Engine:
                         break
                     last = v
                 await asyncio.sleep(1.5)
-            rec["state"] = "win" if win else "loss"
             amt = float(rec["amount"])
+            if got is not None and bb is not None and abs(got - bb) <= 0.02:  # ব্যালেন্স আগের সমান = স্টেক ফেরত (ড্র)
+                rec["state"], rec["profit"], rec["balAfter"], rec["balEst"] = "draw", 0.0, got, False
+                return
+            rec["state"] = "win" if win else "loss"
             bo = rec.get("balOpen")
             pay_est = round(amt * float(rec["payout"]) / 100.0, 2) if rec.get("payout") else None
             if not win:
