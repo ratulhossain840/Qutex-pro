@@ -343,6 +343,7 @@ def install_tid_patch(c):
         t = _TID["v"]
         if t and isinstance(data, str) and '"tournamentId": 0' in data and data.startswith(('42["account/change"', '42["orders/open"', '42["authorization"')):
             data = data.replace('"tournamentId": 0', '"tournamentId": %d' % t)
+            log.info("tournament-patch → %s", data[:150])
         return orig(data, *a, **k)
     api.send_websocket_request = send
     api._tid_patched = True
@@ -1067,9 +1068,11 @@ class Engine:
                 try:
                     install_tid_patch(c)
                     _TID["v"] = int(tid_use)
+                    rec["tournId"] = int(tid_use)
                     await asyncio.wait_for(c.change_account("PRACTICE"), 15)
                     if getattr(c, "api", None) is not None:
                         c.api.account_type = 1
+                    log.info("টুর্নামেন্ট ট্রেড: ID %s · মানচিত্র %s", tid_use, tournaments_map(c))
                 except Exception as e:  # noqa: BLE001
                     _TID["v"] = 0
                     rec["state"], rec["error"] = "failed", f"tournament_switch: {type(e).__name__}: {e}"[:140]
