@@ -395,6 +395,7 @@ def install_tap(c):
 
 
 TBAL = {}             # টুর্নামেন্ট ID → শেষ জানা (তাজা) ব্যালেন্স
+BAL_LIVE = {}          # মোড → ব্যালেন্স সত্যিই লাইভ বদলায় কি না (প্রমাণ)
 TFRESH = {"ok": False}  # account/change পাঠালে tournamentsBalances সত্যিই হালনাগাদ হয় — এর প্রমাণ পেয়েছি কি
 
 
@@ -1312,8 +1313,10 @@ class Engine:
             amt = float(rec["amount"])
             tie_ev = _deal_tie(oid)
             same = got is not None and bb is not None and abs(got - bb) <= 0.02
+            if not tourn and got is not None and bb is not None and abs(got - bb) > 0.005:
+                BAL_LIVE[rec.get("mode")] = True  # এই মোডে ব্যালেন্স বদলাতে দেখা গেছে — পড়া নির্ভরযোগ্য
             # ড্র বলব শুধু প্রমাণ থাকলে: ডেমো/রিয়েলে ব্যালেন্স সমান হলে; টুর্নামেন্টে তাজা-ব্যালেন্স পদ্ধতি প্রমাণিত হলে বা দাম সমান হলে
-            if same and tie_ev is not False and (not tourn or TFRESH["ok"] or tie_ev is True):
+            if same and tie_ev is not False and ((tourn and TFRESH["ok"]) or (not tourn and BAL_LIVE.get(rec.get("mode"))) or tie_ev is True):
                 rec["state"], rec["profit"], rec["balAfter"], rec["balEst"] = "draw", 0.0, got, False
                 return
             rec["state"] = "win" if win else "loss"
