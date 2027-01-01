@@ -337,7 +337,10 @@ def install_tid_patch(c):
     api = getattr(c, "api", None)
     if api is None or getattr(api, "_tid_patched", False):
         return
-    orig = api.send_websocket_request
+    orig = getattr(api, "send_websocket_request", None)
+    if orig is None:
+        log.warning("send_websocket_request নেই — টুর্নামেন্ট প্যাচ বসানো গেল না")
+        return
 
     def send(data, *a, **k):
         t = _TID["v"]
@@ -389,6 +392,36 @@ def install_tap(c):
         return _om(ws, msg)
     wss.on_message = tap
     wss._tapped = True
+
+
+TBAL = {}             # টুর্নামেন্ট ID → শেষ জানা (তাজা) ব্যালেন্স
+TFRESH = {"ok": False}  # account/change পাঠালে tournamentsBalances সত্যিই হালনাগাদ হয় — এর প্রমাণ পেয়েছি কি
+
+
+def _deal_tie(oid):
+    """Quotex-এর deals বার্তায় open/close দাম থাকলে সমান কি না (ড্রের সরাসরি প্রমাণ); না থাকলে None।"""
+    d = ((CLOSES.get(str(oid)) or {}).get("deal")) or {}
+    for a, b in (("openPrice", "closePrice"), ("open_price", "close_price")):
+        if a in d and b in d:
+            try:
+                return abs(float(d[a]) - float(d[b])) < 1e-12
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+async def t_fresh_bal(c, rec):
+    """টুর্নামেন্টের ব্যালেন্স ট্রেডের ভেতরে নিজে হালনাগাদ হয় না — account/change আবার পাঠালে তাজা সংখ্যা আসে।"""
+    tid = int(rec.get("tournId") or 0)
+    _TID["v"] = tid
+    install_tid_patch(c)
+    try:
+        await asyncio.wait_for(c.change_account("PRACTICE"), 8)
+    except Exception:  # noqa: BLE001
+        pass
+    await asyncio.sleep(1.3)
+    v = tournaments_map(c).get(tid)
+    return None if v is None else float(v)
 
 
 async def read_bal(c, rec, t=4):
@@ -1134,7 +1167,7 @@ class Engine:
             install_tap(c)
             try:
                 if rec.get("mode") == "tournament":  # টুর্নামেন্টের ব্যালেন্স আলাদা জায়গায় থাকে
-                    rec["balBefore"] = tournaments_map(c).get(int(tid_use))
+                    rec["balBefore"] = TBAL.get(int(tid_use), tournaments_map(c).get(int(tid_use)))
                 else:
                     rec["balBefore"] = await read_bal(c, rec, 4)
             except Exception:  # noqa: BLE001
@@ -1246,20 +1279,41 @@ class Engine:
             await asyncio.sleep(2)
             last = None
             got = None
-            for _ in range(8):
-                try:
-                    v = await read_bal(c, rec, 8)
-                except Exception:  # noqa: BLE001
-                    v = None
-                if v is not None:
-                    got = v
-                    right_way = bb is None or (v > bb if win else v < bb)
-                    if right_way and last is not None and abs(v - last) < 1e-9:
-                        break
-                    last = v
-                await asyncio.sleep(1.5)
+            tourn = rec.get("mode") == "tournament"
+            if tourn:  # টুর্নামেন্ট: নিজে হালনাগাদ হয় না → account/change দিয়ে তাজা ব্যালেন্স আনি (সর্বোচ্চ ৩ বার)
+                for _ in range(3):
+                    try:
+                        v = await t_fresh_bal(c, rec)
+                    except Exception:  # noqa: BLE001
+                        v = None
+                    if v is not None:
+                        got = v
+                        if bb is None or abs(v - bb) > 0.005:
+                            break
+                    await asyncio.sleep(1.5)
+                if got is not None and bb is not None and abs(got - bb) > 0.005:
+                    TFRESH["ok"] = True  # ব্যালেন্স সত্যিই বদলায় — পদ্ধতি কাজ করছে
+                    win = got > bb      # তাজা ব্যালেন্সই সবচেয়ে নির্ভরযোগ্য
+                if got is not None:
+                    TBAL[int(rec.get("tournId") or 0)] = got
+            else:
+                for _ in range(8):
+                    try:
+                        v = await read_bal(c, rec, 8)
+                    except Exception:  # noqa: BLE001
+                        v = None
+                    if v is not None:
+                        got = v
+                        right_way = bb is None or (v > bb if win else v < bb)
+                        if right_way and last is not None and abs(v - last) < 1e-9:
+                            break
+                        last = v
+                    await asyncio.sleep(1.5)
             amt = float(rec["amount"])
-            if got is not None and bb is not None and abs(got - bb) <= 0.02:  # ব্যালেন্স আগের সমান = স্টেক ফেরত (ড্র)
+            tie_ev = _deal_tie(oid)
+            same = got is not None and bb is not None and abs(got - bb) <= 0.02
+            # ড্র বলব শুধু প্রমাণ থাকলে: ডেমো/রিয়েলে ব্যালেন্স সমান হলে; টুর্নামেন্টে তাজা-ব্যালেন্স পদ্ধতি প্রমাণিত হলে বা দাম সমান হলে
+            if same and tie_ev is not False and (not tourn or TFRESH["ok"] or tie_ev is True):
                 rec["state"], rec["profit"], rec["balAfter"], rec["balEst"] = "draw", 0.0, got, False
                 return
             rec["state"] = "win" if win else "loss"
