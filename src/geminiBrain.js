@@ -53,7 +53,7 @@ const noThink = new Set()
 let rr = 0
 const isCool = (id) => (cool.get(id) || 0) > Date.now()
 const setCool = (id, ms) => cool.set(id, Date.now() + ms)
-export const lastStat = { ok: 0, fail: 0, lastMs: 0, lastErr: '', model: '' }
+export const lastStat = { ok: 0, fail: 0, lastMs: 0, lastErr: '', model: '', detail: '' }
 
 const SYSTEM = `তুমি একজন কঠোর বাইনারি-অপশন (১ মিনিট) ট্রেড-রিভিউয়ার। তোমাকে একটি প্রার্থী সিগনাল ও তার সব তথ্য দেওয়া হবে।
 নিয়ম (ভাঙা যাবে না):
@@ -88,13 +88,17 @@ async function callOnce(key, model, body, ms, outer) {
     if (!r.ok) {
       const kid = key.slice(-6)
       if (r.status === 429) setCool(`${kid}|${model}`, 60e3)
-      else if (r.status === 401 || r.status === 403) setCool(kid, 10 * 60e3)
+      else if (r.status === 401) setCool(kid, 10 * 60e3)
+      else if (r.status === 403) setCool(`${kid}|${model}`, 5 * 60e3) // শুধু এই key+মডেল জোড়া; অন্য মডেলে চেষ্টা চলবে
       else if (r.status === 404) setCool(`M|${model}`, 30 * 60e3)
       else if ((r.status === 503 || r.status === 500) && !body._retried) { // সাময়িক ব্যস্ততা — একবার ০.৩ সেকেন্ড পরে একই মডেলে
         await new Promise((x) => setTimeout(x, 300))
         return callOnce(key, model, { ...body, _retried: true }, ms, outer)
       }
       else if (r.status === 503) setCool(`${kid}|${model}`, 20e3)
+      let why = ''
+      try { const ej = await r.json(); why = String(ej?.error?.message || ej?.error?.status || '').replace(/\s+/g, ' ').slice(0, 140) } catch { /* নেই */ }
+      lastStat.detail = `${kid}·${model}: http${r.status} ${why}`.trim()
       throw new Error('http' + r.status)
     }
     const j = await r.json()
@@ -169,4 +173,25 @@ export function warm() {
   if (!k) return
   discoverModels()
   fetch(`${API}/models?pageSize=1`, { headers: { 'x-goog-api-key': k }, signal: AbortSignal.timeout(4000) }).catch(() => {})
+}
+
+// বাটন থেকে টেস্ট: প্রতিটি key × মডেল আলাদা করে ছোট কল — কোনটা চলছে/কেন না চলছে দেখায়
+export async function diag() {
+  await discoverModels()
+  const keys = geminiKeys()
+  if (!keys.length) return ['⚠️ কোনো Gemini key পাওয়া যায়নি (Render env GEMINI_KEYS)']
+  const out = []
+  const body = { systemInstruction: { parts: [{ text: 'JSON দাও: {"ok":true}' }] }, contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 20, responseMimeType: 'application/json' } }
+  await Promise.all(keys.flatMap((k, i) => MODELS.map(async (m) => {
+    const t0 = Date.now()
+    try {
+      const r = await fetch(`${API}/models/${m}:generateContent`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': k }, body: JSON.stringify(body), signal: AbortSignal.timeout(7000) })
+      if (r.ok) { out.push([i, m, `✅ ${Date.now() - t0}ms`]); return }
+      let why = ''
+      try { const ej = await r.json(); why = String(ej?.error?.message || '').replace(/\s+/g, ' ').slice(0, 90) } catch { /* নেই */ }
+      out.push([i, m, `❌ http${r.status} ${why}`])
+    } catch (e) { out.push([i, m, '❌ ' + (e?.name === 'TimeoutError' ? 'সময় শেষ' : e?.message || 'ত্রুটি')]) }
+  })))
+  out.sort((a, b) => a[0] - b[0] || a[1].localeCompare(b[1]))
+  return out.map(([i, m, t]) => `key${i + 1} · ${m}: ${t}`)
 }
