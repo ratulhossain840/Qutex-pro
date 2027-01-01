@@ -328,6 +328,26 @@ def _tourn_scan(obj, path="", depth=0, out=None, seen=None):
     return out
 
 
+_TID = {"v": 0}  # চলতি টুর্নামেন্ট ID (0 = সাধারণ অ্যাকাউন্ট)
+
+
+def install_tid_patch(c):
+    """pyquotex ফর্কে account/change, orders/open ও authorization মেসেজে tournamentId সবসময় 0 বসানো।
+    টুর্নামেন্ট ট্রেডের সময় পাঠানো মেসেজে আসল ID বসিয়ে দিই (_TID["v"] != 0 হলে)।"""
+    api = getattr(c, "api", None)
+    if api is None or getattr(api, "_tid_patched", False):
+        return
+    orig = api.send_websocket_request
+
+    def send(data, *a, **k):
+        t = _TID["v"]
+        if t and isinstance(data, str) and '"tournamentId": 0' in data and data.startswith(('42["account/change"', '42["orders/open"', '42["authorization"')):
+            data = data.replace('"tournamentId": 0', '"tournamentId": %d' % t)
+        return orig(data, *a, **k)
+    api.send_websocket_request = send
+    api._tid_patched = True
+
+
 def tournaments_map(client):
     """api.account_balance.tournamentsBalances = {'981': 100, ...} → {id(int): balance}"""
     out = {}
@@ -1039,14 +1059,19 @@ class Engine:
                 rec["state"], rec["error"] = "skipped", "not_connected"
                 return
             if rec.get("mode") == "tournament":
-                # টুর্নামেন্ট = বিশেষ PRACTICE অ্যাকাউন্ট; tournament_id লাগে (pyquotex ডক: change_account("PRACTICE", tournament_id=…))
+                # টুর্নামেন্ট = বিশেষ PRACTICE অ্যাকাউন্ট; ফর্কে tournament_id প্যারামিটার নেই → install_tid_patch দিয়ে মেসেজে ID বসাই
                 tid_use = int(rec.get("tournId") or 0) or find_tournament_id(c)
                 if not tid_use:
                     rec["state"], rec["error"] = "failed", "tournament_id_not_found — বটে /tdebug পাঠান"
                     return
                 try:
-                    await asyncio.wait_for(c.change_account("PRACTICE", tournament_id=tid_use), 15)
+                    install_tid_patch(c)
+                    _TID["v"] = int(tid_use)
+                    await asyncio.wait_for(c.change_account("PRACTICE"), 15)
+                    if getattr(c, "api", None) is not None:
+                        c.api.account_type = 1
                 except Exception as e:  # noqa: BLE001
+                    _TID["v"] = 0
                     rec["state"], rec["error"] = "failed", f"tournament_switch: {type(e).__name__}: {e}"[:140]
                     return
                 await asyncio.sleep(1.0)
@@ -1054,7 +1079,10 @@ class Engine:
                 c.set_account_mode("REAL" if rec.get("mode") == "real" else "PRACTICE")
             patch_profile(c)
             try:
-                rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 4))
+                if rec.get("mode") == "tournament":  # টুর্নামেন্টের ব্যালেন্স আলাদা জায়গায় থাকে
+                    rec["balBefore"] = tournaments_map(c).get(int(tid_use))
+                else:
+                    rec["balBefore"] = float(await asyncio.wait_for(c.get_balance(), 4))
             except Exception:  # noqa: BLE001
                 rec["balBefore"] = None
             if rec["balBefore"] is not None and rec["amount"] > rec["balBefore"] + 1e-9:
@@ -1201,6 +1229,7 @@ class Engine:
             try:  # ট্রেড শেষ — অ্যাকাউন্ট আবার ডেমোতে ফেরানো (দুর্ঘটনায় রিয়েল থেকে না যায়)
                 if self.client is not None:
                     if rec.get("mode") == "tournament":
+                        _TID["v"] = 0
                         try:  # টুর্নামেন্ট থেকে সাধারণ ডেমোতে ফেরা
                             await asyncio.wait_for(self.client.change_account("PRACTICE"), 10)
                         except Exception:  # noqa: BLE001
