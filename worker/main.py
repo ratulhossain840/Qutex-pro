@@ -56,7 +56,7 @@ WL = {k for k in WL_REAL} | {k + "_OTC" for k in WL_OTC}
 
 
 # ক্রিপ্টো OTC (Quotex-এ দেখানো নাম ধরে মেলানো — সিম্বলের কোড আলাদা হতে পারে)
-CRYPTO_NAMES = {"BITCOINCASH", "BITCOIN", "ETHEREUMCLASSIC", "CHAINLINK", "SOLANA", "TONCOIN", "TRUMP", "RIPPLE", "ZCASH", "AVALANCHE", "POLKADOT", "LITECOIN", "ETHEREUM", "DASH", "COSMOS"}
+CRYPTO_NAMES = {"BITCOINCASH", "BITCOIN", "ETHEREUMCLASSIC", "CHAINLINK", "SOLANA", "TONCOIN", "RIPPLE", "AVALANCHE", "POLKADOT", "LITECOIN", "ETHEREUM", "DASH", "COSMOS"}
 
 
 def crypto_name_ok(name, otc):
@@ -420,7 +420,7 @@ async def t_fresh_bal(c, rec):
         await asyncio.wait_for(c.change_account("PRACTICE"), 8)
     except Exception:  # noqa: BLE001
         pass
-    await asyncio.sleep(1.3)
+    await asyncio.sleep(1.1)
     v = tournaments_map(c).get(tid)
     return None if v is None else float(v)
 
@@ -1270,14 +1270,15 @@ class Engine:
                         if time.time() > close_at + 30 and v <= base + 0.02:
                             win, src = False, "bal"
                             break
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.2)
             rec["resSrc"] = src
             if win is None:
                 rec["state"], rec["error"] = "unknown", "no_result — ট্রেড খুলেছিল, কিন্তু ফল ধরা যায়নি (Quotex-এ নিজে দেখুন)"
                 return
             # ব্যালেন্স আপডেট হতে একটু দেরি হয় (জিতলে স্টেক+লাভ পরে জমা পড়ে) — স্থির হওয়া পর্যন্ত অপেক্ষা
             bb = rec["balBefore"]
-            await asyncio.sleep(2)
+            if rec.get("mode") != "tournament":
+                await asyncio.sleep(0.6)
             last = None
             got = None
             tourn = rec.get("mode") == "tournament"
@@ -1291,16 +1292,16 @@ class Engine:
                         got = v
                         if bb is None or abs(v - bb) > 0.005:
                             break
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(1.0)
                 if got is not None and bb is not None and abs(got - bb) > 0.005:
                     TFRESH["ok"] = True  # ব্যালেন্স সত্যিই বদলায় — পদ্ধতি কাজ করছে
                     win = got > bb      # তাজা ব্যালেন্সই সবচেয়ে নির্ভরযোগ্য
                 if got is not None:
                     TBAL[int(rec.get("tournId") or 0)] = got
             else:
-                for _ in range(8):
+                for _ in range(10):
                     try:
-                        v = await read_bal(c, rec, 8)
+                        v = await read_bal(c, rec, 5)
                     except Exception:  # noqa: BLE001
                         v = None
                     if v is not None:
@@ -1309,7 +1310,7 @@ class Engine:
                         if right_way and last is not None and abs(v - last) < 1e-9:
                             break
                         last = v
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(0.8)
             amt = float(rec["amount"])
             tie_ev = _deal_tie(oid)
             same = got is not None and bb is not None and abs(got - bb) <= 0.02
