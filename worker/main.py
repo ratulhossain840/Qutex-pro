@@ -72,8 +72,8 @@ def wl_ok(pr):
 
 SCAN = {"on": False, "min": 88.0, "last": 0.0, "ready": 0, "want": 0}  # সব-মার্কেট স্ক্যান (অটো-ট্রেড)
 TRADES = []  # সাম্প্রতিক ডেমো ট্রেড (সর্বোচ্চ ৪০)
-TRADE_MAX_AMOUNT = 100.0
-TRADE_MAX_AMOUNT_REAL = 50.0
+TRADE_MAX_AMOUNT = float(os.environ.get("TRADE_MAX_AMOUNT", "1000"))
+TRADE_MAX_AMOUNT_REAL = float(os.environ.get("REAL_TRADE_MAX", "50"))
 PIN_EVENT = threading.Event()
 PIN_BOX = {"code": ""}
 RECONNECT = threading.Event()
@@ -1514,6 +1514,21 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 text = ""
             return self._send(200, {"ok": True, "data": text})
+        if u.path == "/balances":  # Quotex-এর আসল ব্যালেন্স (ডেমো/রিয়েল/টুর্নামেন্ট) — মোড না বদলিয়ে পড়া
+            c = ENGINE.client
+            if c is None:
+                return self._send(200, {"ok": False, "error": "not_connected"})
+            ab = getattr(getattr(c, "api", None), "account_balance", None)
+            if not isinstance(ab, dict):
+                return self._send(200, {"ok": False, "error": "no_balance_yet"})
+            def _f(x):
+                try:
+                    return None if x is None else float(x)
+                except Exception:  # noqa: BLE001
+                    return None
+            tm = tournaments_map(c)
+            return self._send(200, {"ok": True, "demo": _f(ab.get("demoBalance")), "real": _f(ab.get("liveBalance")),
+                                    "tournaments": {str(k): v for k, v in tm.items()}})
         if u.path == "/tdebug":
             c = ENGINE.client
             if c is None:
