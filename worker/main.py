@@ -167,7 +167,20 @@ def install_login_diag():
 
 
 LATE_MAX = float(os.environ.get("LATE_MAX", "2.0"))  # এন্ট্রি-সময়ের পর এর বেশি দেরি হলে ট্রেড বাতিল (সেকেন্ড)
+BUY_LEAD_FIXED = "BUY_LEAD" in os.environ
 BUY_LEAD = float(os.environ.get("BUY_LEAD", "0.3"))  # নেটওয়ার্ক-বিলম্ব পূরণে এতটুকু আগে অর্ডার পাঠানো
+
+
+_ENTRIES = []   # আসন্ন এন্ট্রির সময় — স্ক্যানার এর আশেপাশে চুপ থাকে (লুপ ব্যস্ত থাকলে অর্ডার দেরি হয়)
+_RTT = []       # সাম্প্রতিক অর্ডার রাউন্ডট্রিপ (buy পাঠানো → সাড়া), সেকেন্ডে
+
+
+def buy_lead():
+    """অর্ডার কতটুকু আগে পাঠাব: আসল রাউন্ডট্রিপের অর্ধেক (সার্ভারে পৌঁছাতে একমুখী সময়), ০.২৫–১.০ সেকেন্ডের মধ্যে।"""
+    if BUY_LEAD_FIXED or len(_RTT) < 3:
+        return BUY_LEAD
+    r = sorted(_RTT[-5:])[len(_RTT[-5:]) // 2]
+    return max(0.25, min(1.0, r * 0.5))
 
 
 def normalize(raw):
@@ -268,18 +281,26 @@ def patch_profile(c):
     ব্যর্থ হলে ফাঁকা প্রোফাইল ফেরত দিই; ট্রেডের জন্য আসল ডেটা (WebSocket) আলাদা।"""
     from types import SimpleNamespace
 
+    failed_at = {"t": 0.0}
+
     def wrap(owner, name):
         orig = getattr(owner, name, None)
         if orig is None or getattr(orig, "_safe", False):
             return
 
         async def safe(*a, **k):
+            if time.time() - failed_at["t"] < 600:  # সম্প্রতি ব্যর্থ হয়েছে — আবার নেটওয়ার্কে গিয়ে অপেক্ষা নয় (এটাই ট্রেডে দেরি করত)
+                return _empty_profile()
             try:
-                r = await orig(*a, **k)
+                r = await asyncio.wait_for(orig(*a, **k), 2.5)
                 if r is not None:
                     return r
             except Exception as e:  # noqa: BLE001
-                log.info("get_profile failed (%s: %s) — ফাঁকা প্রোফাইল দিলাম", type(e).__name__, e)
+                log.info("get_profile failed (%s: %s) — ফাঁকা প্রোফাইল দিলাম, ১০ মিনিট আর চেষ্টা নয়", type(e).__name__, e)
+            failed_at["t"] = time.time()
+            return _empty_profile()
+
+        def _empty_profile():
             return SimpleNamespace(nick_name="", demo_balance=0.0, live_balance=0.0, profile_id=0,
                                    avatar="", country_name="", country=0, offset=0, currency_symbol="$")
         safe._safe = True
@@ -288,6 +309,14 @@ def patch_profile(c):
     if api is not None:
         wrap(api, "get_profile")
     wrap(c, "get_profile")
+    if not getattr(c, "_fast_time", False):
+        async def fast_time(*a, **k):  # buy() অর্ডার পাঠানোর আগে এটা await করে — নেটওয়ার্ক ছাড়া, সাথে সাথে ফেরত
+            try:
+                return c.api.timesync.server_timestamp
+            except Exception:  # noqa: BLE001
+                return time.time()
+        c.get_server_time = fast_time
+        c._fast_time = True
 
 
 class ReconnectRequested(Exception):
@@ -1055,6 +1084,10 @@ class Engine:
         fail = {}
         while self.client is client:
             await asyncio.sleep(1.5)
+            _n = time.time()
+            _ENTRIES[:] = [e for e in _ENTRIES if e > _n - 8]
+            if any(-2 < e - _n < 8 for e in _ENTRIES):  # এন্ট্রির ঠিক আগে-পরে স্ক্যান বিরতি
+                continue
             if not SCAN["on"]:
                 continue
             if time.time() - SCAN["last"] > 180:  # Node ৩ মিনিট সাড়া না দিলে বন্ধ (ডেড-ম্যান)
@@ -1137,6 +1170,7 @@ class Engine:
         try:
             c = self.client
             # ── এন্ট্রির ~৬ সেকেন্ড আগে প্রস্তুতি (ব্যালেন্স, অ্যাসেট-নাম) — যাতে এন্ট্রির মুহূর্তে শুধু buy বাকি থাকে ──
+            _ENTRIES.append(rec["entry"])
             pre = rec["entry"] - 6 - time.time()
             if pre > 0:
                 await asyncio.sleep(pre)
@@ -1183,7 +1217,9 @@ class Engine:
                     buy_asset = ra[0]
             except Exception as e:  # noqa: BLE001
                 log.info("get_available_asset %s: %s: %s", rec["symbol"], type(e).__name__, e)
-            wait = rec["entry"] - time.time() - BUY_LEAD
+            lead = buy_lead()
+            rec["lead"] = round(lead, 2)
+            wait = rec["entry"] - time.time() - lead
             if wait > 0:
                 await asyncio.sleep(wait)
             rec["buyAt"] = time.time()
@@ -1217,6 +1253,9 @@ class Engine:
             rec["state"], rec["oid"] = "open", str(oid) if oid else ""
             rec["openedAt"] = time.time()
             rec["delay"] = round(rec["openedAt"] - rec["entry"], 2)  # এন্ট্রি-সময় থেকে কত সেকেন্ড পরে/আগে খুলল
+            rec["rtt"] = round(rec["openedAt"] - rec["buyAt"], 2)     # অর্ডার পাঠানো → সাড়া
+            _RTT.append(rec["rtt"])
+            del _RTT[:-10]
             if isinstance(info, dict):
                 for k_src, k_dst in (("openTimestamp", "qOpenTs"), ("closeTimestamp", "qCloseTs"), ("openPrice", "qOpenPrice"), ("expiration", "qExp")):
                     if info.get(k_src) is not None:
