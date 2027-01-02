@@ -992,10 +992,24 @@ export default function App() {
                             </>)}
                           </div>}
                           {(
+                            <>
                             <div style={row}>
                               <span style={{ color: C.muted }}>শুরুর অঙ্ক:</span>
                               {chips.filter((n) => auto.mode !== 'real' || (tour ? true : bdt ? n <= 500 : n <= 4)).map((n) => chip(auto.base === n, () => autoSet({ base: n }), (bdt ? '৳' : '$') + n, n))}
                             </div>
+                            <div style={row}>
+                              <span style={{ color: C.muted }}>নিজে ঠিক করুন:</span>
+                              {chip(false, () => { const st = bdt ? (auto.base < 1000 ? 100 : 500) : auto.base < 10 ? 1 : auto.base < 100 ? 5 : 10; autoSet({ base: Math.max(bdt ? 100 : 1, auto.base - st) }) }, '−', 'dec')}
+                              <input
+                                type="number" inputMode="decimal" min={bdt ? 100 : 1} step={bdt ? 100 : 1} defaultValue={auto.base} key={'base' + auto.base}
+                                onBlur={(e) => { const n = Number(e.target.value); if (n > 0 && n !== auto.base) autoSet({ base: n }) }}
+                                onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
+                                style={{ width: 84, padding: 6, borderRadius: 6, background: C.panel, color: C.text, border: `1px solid ${C.border}`, fontSize: 13, fontWeight: 800, textAlign: 'center' }}
+                              />
+                              {chip(false, () => { const st = bdt ? (auto.base < 1000 ? 100 : 500) : auto.base < 10 ? 1 : auto.base < 100 ? 5 : 10; autoSet({ base: auto.base + st }) }, '+', 'inc')}
+                              <span style={{ color: C.muted, fontSize: 10.5 }}>শেষ ধাপ: {bdt ? '৳' : '$'}{Math.round(auto.base * Math.pow(2, (auto.maxSteps || 2) - 1))}</span>
+                            </div>
+                            </>
                           )}
                           <div style={row}>
                             <span style={{ color: C.muted }}>মার্টিংগেল ধাপ:</span>
@@ -1017,9 +1031,9 @@ export default function App() {
                           </div>
                           {auto.plan && auto.vb && (
                             <div style={{ marginTop: 6, color: C.muted, fontSize: 11 }}>
-                              প্ল্যান ব্যালেন্স: <b style={{ color: C.text }}>৳{Math.round(auto.vb.balance)}</b> · আজ <b style={{ color: auto.vb.profit >= 0 ? C.green : C.red }}>{auto.vb.profit >= 0 ? '+' : ''}৳{Math.round(auto.vb.profit)}</b> / টার্গেট ৳{auto.vb.target}
+                              Quotex ব্যালেন্স: <b style={{ color: C.text }}>{auto.vb.cur === 'BDT' ? '৳' : '$'}{auto.vb.balance != null ? Math.round(auto.vb.balance * 100) / 100 : '—'}</b> · আজ (প্ল্যান ট্রেড) <b style={{ color: auto.vb.profit >= 0 ? C.green : C.red }}>{auto.vb.profit >= 0 ? '+' : ''}{auto.vb.cur === 'BDT' ? '৳' : '$'}{auto.vb.profit}</b> / টার্গেট {auto.vb.cur === 'BDT' ? '৳' : '$'}{auto.vb.target}
                               {auto.vb.locked && <b style={{ color: C.gold }}> · 🔒 আজকের জন্য লক, কাল খুলবে</b>}
-                              <Btn disabled={autoBusy} onClick={() => window.confirm('প্ল্যান ব্যালেন্স ৳১০,০০০ থেকে নতুন শুরু হবে?') && autoSet({ planReset: true })} style={{ marginLeft: 8, padding: '3px 8px', borderRadius: 6, background: C.panel, color: C.muted, fontSize: 10.5, border: `1px solid ${C.border}` }}>♻️</Btn>
+                              <Btn disabled={autoBusy} onClick={() => window.confirm('কম্পাউন্ডিং Quotex-এর এখনকার ব্যালেন্স থেকে নতুন শুরু হবে এবং আজকের লক খুলে যাবে। নিশ্চিত?') && autoSet({ planReset: true })} style={{ marginLeft: 8, padding: '3px 8px', borderRadius: 6, background: C.panel, color: C.muted, fontSize: 10.5, border: `1px solid ${C.border}` }}>♻️</Btn>
                             </div>
                           )}
                         </>
