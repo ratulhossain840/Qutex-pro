@@ -1514,21 +1514,6 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 text = ""
             return self._send(200, {"ok": True, "data": text})
-        if u.path == "/balances":  # Quotex-এর আসল ব্যালেন্স (ডেমো/রিয়েল/টুর্নামেন্ট) — মোড না বদলিয়ে পড়া
-            c = ENGINE.client
-            if c is None:
-                return self._send(200, {"ok": False, "error": "not_connected"})
-            ab = getattr(getattr(c, "api", None), "account_balance", None)
-            if not isinstance(ab, dict):
-                return self._send(200, {"ok": False, "error": "no_balance_yet"})
-            def _f(x):
-                try:
-                    return None if x is None else float(x)
-                except Exception:  # noqa: BLE001
-                    return None
-            tm = tournaments_map(c)
-            return self._send(200, {"ok": True, "demo": _f(ab.get("demoBalance")), "real": _f(ab.get("liveBalance")),
-                                    "tournaments": {str(k): v for k, v in tm.items()}})
         if u.path == "/tdebug":
             c = ENGINE.client
             if c is None:
