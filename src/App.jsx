@@ -1031,9 +1031,9 @@ export default function App() {
                           </div>
                           {auto.plan && auto.vb && (
                             <div style={{ marginTop: 6, color: C.muted, fontSize: 11 }}>
-                              Quotex ব্যালেন্স: <b style={{ color: C.text }}>{auto.vb.cur === 'BDT' ? '৳' : '$'}{auto.vb.balance != null ? Math.round(auto.vb.balance * 100) / 100 : '—'}</b> · আজ (প্ল্যান ট্রেড) <b style={{ color: auto.vb.profit >= 0 ? C.green : C.red }}>{auto.vb.profit >= 0 ? '+' : ''}{auto.vb.cur === 'BDT' ? '৳' : '$'}{auto.vb.profit}</b> / টার্গেট {auto.vb.cur === 'BDT' ? '৳' : '$'}{auto.vb.target}
+                              প্ল্যান ব্যালেন্স: <b style={{ color: C.text }}>৳{Math.round(auto.vb.balance)}</b> · আজ <b style={{ color: auto.vb.profit >= 0 ? C.green : C.red }}>{auto.vb.profit >= 0 ? '+' : ''}৳{Math.round(auto.vb.profit)}</b> / টার্গেট ৳{auto.vb.target}
                               {auto.vb.locked && <b style={{ color: C.gold }}> · 🔒 আজকের জন্য লক, কাল খুলবে</b>}
-                              <Btn disabled={autoBusy} onClick={() => window.confirm('কম্পাউন্ডিং Quotex-এর এখনকার ব্যালেন্স থেকে নতুন শুরু হবে এবং আজকের লক খুলে যাবে। নিশ্চিত?') && autoSet({ planReset: true })} style={{ marginLeft: 8, padding: '3px 8px', borderRadius: 6, background: C.panel, color: C.muted, fontSize: 10.5, border: `1px solid ${C.border}` }}>♻️</Btn>
+                              <Btn disabled={autoBusy} onClick={() => window.confirm('প্ল্যান ব্যালেন্স ৳১০,০০০ থেকে নতুন শুরু হবে?') && autoSet({ planReset: true })} style={{ marginLeft: 8, padding: '3px 8px', borderRadius: 6, background: C.panel, color: C.muted, fontSize: 10.5, border: `1px solid ${C.border}` }}>♻️</Btn>
                             </div>
                           )}
                         </>
