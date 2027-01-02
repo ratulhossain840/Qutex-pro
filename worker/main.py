@@ -1197,7 +1197,24 @@ class Engine:
                     return
                 await asyncio.sleep(1.0)
             else:
-                c.set_account_mode("REAL" if rec.get("mode") == "real" else "PRACTICE")
+                # আসল অ্যাকাউন্ট বদল: set_account_mode শুধু লাইব্রেরির ফ্ল্যাগ বদলায়, অর্ডার যায় api.account_type দিয়ে —
+                # তাই change_account দিয়ে সার্ভারকেও জানাতে হয়, নইলে "রিয়েল" ট্রেডও ডেমোতে পড়ে।
+                want_real = rec.get("mode") == "real"
+                want_t = 0 if want_real else 1
+                cur_t = getattr(getattr(c, "api", None), "account_type", None)
+                if want_real or cur_t != want_t:
+                    try:
+                        await asyncio.wait_for(c.change_account("REAL" if want_real else "PRACTICE"), 10)
+                        await asyncio.sleep(1.3)
+                    except Exception as e:  # noqa: BLE001
+                        rec["state"], rec["error"] = "failed", f"account_switch: {type(e).__name__}: {e}"[:140]
+                        return
+                    cur_t = getattr(getattr(c, "api", None), "account_type", None)
+                if cur_t != want_t:
+                    rec["state"], rec["error"] = "failed", f"account_switch_failed (চাই {'REAL' if want_real else 'PRACTICE'}, আছে {cur_t})"
+                    return
+                rec["acct"] = "REAL" if want_real else "PRACTICE"
+                log.info("অ্যাকাউন্ট: %s (account_type=%s)", rec["acct"], cur_t)
             patch_profile(c)
             install_tap(c)
             try:
@@ -1418,6 +1435,11 @@ class Engine:
                             await asyncio.wait_for(self.client.change_account("PRACTICE"), 10)
                         except Exception:  # noqa: BLE001
                             pass
+                    elif rec.get("mode") == "real":  # রিয়েল ট্রেড শেষ — সার্ভারসহ আবার ডেমোতে (দুর্ঘটনায় রিয়েল না থাকে)
+                        try:
+                            await asyncio.wait_for(self.client.change_account("PRACTICE"), 10)
+                        except Exception:  # noqa: BLE001
+                            pass
                     self.client.set_account_mode("PRACTICE")
             except Exception:  # noqa: BLE001
                 pass
@@ -1514,6 +1536,21 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 text = ""
             return self._send(200, {"ok": True, "data": text})
+        if u.path == "/balances":  # Quotex-এর আসল ব্যালেন্স (ডেমো/রিয়েল/টুর্নামেন্ট) — মোড না বদলিয়ে পড়া
+            c = ENGINE.client
+            if c is None:
+                return self._send(200, {"ok": False, "error": "not_connected"})
+            ab = getattr(getattr(c, "api", None), "account_balance", None)
+            if not isinstance(ab, dict):
+                return self._send(200, {"ok": False, "error": "no_balance_yet"})
+            def _f(x):
+                try:
+                    return None if x is None else float(x)
+                except Exception:  # noqa: BLE001
+                    return None
+            tm = tournaments_map(c)
+            return self._send(200, {"ok": True, "demo": _f(ab.get("demoBalance")), "real": _f(ab.get("liveBalance")),
+                                    "tournaments": {str(k): v for k, v in tm.items()}})
         if u.path == "/tdebug":
             c = ENGINE.client
             if c is None:
